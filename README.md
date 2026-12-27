@@ -12,7 +12,7 @@ not affiliated with detekt.
 ```kotlin
 plugins {
     id("io.gitlab.arturbosch.detekt") version "1.23.4"
-    id("io.github.ilshat-galimov.lintel-kt") version "VERSION"
+    id("io.github.ilshat-galimov.lintel-kt") version "0.1.0"
 }
 ```
 
@@ -24,7 +24,7 @@ is not among them is named in a warning. detekt's `allRules` is not supported.
 
 ```kotlin
 // root build.gradle.kts
-plugins { id("io.github.ilshat-galimov.lintel-kt.boundaries") version "VERSION" }
+plugins { id("io.github.ilshat-galimov.lintel-kt.boundaries") version "0.1.0" }
 ```
 
 ```yaml
