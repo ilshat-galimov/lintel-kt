@@ -40,4 +40,5 @@ if [ "${1:-}" = --gen ]; then
   python3 gen.py
 fi
 cd analyzer
+"$BLOOD" pkg fetch
 "$BLOOD" build bloodlint.main -o "../out/native/$PLATFORM/blood-lint"

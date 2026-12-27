@@ -14,7 +14,9 @@ env:
 
 jobs:
   analyzer:
+    name: analyzer (${{ matrix.platform }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           # The oldest supported image, for the oldest glibc.
@@ -22,7 +24,7 @@ jobs:
           - { os: macos-15, platform: macos-arm64, cli: macos-arm64, sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood and tree-sitter
         run: |
           mkdir -p "$RUNNER_TEMP/tools/ts"; cd "$RUNNER_TEMP/tools"
@@ -48,19 +50,19 @@ jobs:
         os: [ubuntu-22.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*
           merge-multiple: true
           path: out/native
       - run: chmod +x out/native/*/blood-lint
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew check requireBinaries :plugin:jar
+      - uses: gradle/actions/setup-gradle@v5
+      - run: ./gradlew check requireBinaries jar
       - if: matrix.os == 'ubuntu-22.04'
         uses: actions/upload-artifact@v4
         with:
@@ -72,17 +74,17 @@ jobs:
     needs: plugin
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*
           merge-multiple: true
           path: out/native
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
       - run: ./gradlew publishPlugins -PreleaseVersion="${GITHUB_REF_NAME#v}"
         env:
           GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PUBLISH_KEY }}
