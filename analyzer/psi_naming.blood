@@ -1,0 +1,195 @@
+namespace bloodlint
+
+// PSI helpers of the naming, potential-bugs and performance rules.
+
+/// detekt's `identifierName()`: the name as written, with backticks.
+fn Tree.identifier_name(t: Tree, i: u64) -> str {
+    let n = t.name_node(i)
+    if n == NONE { "<no name provided>" } else { t.text(n) }
+}
+
+/// First direct child that is not a comment, or NONE.
+fn Tree.first_child(t: Tree, i: u64) -> u64 {
+    let c = i + 1
+    while c < t.next(i) {
+        if !t.is_comment(c) { return c }
+        c = t.next(c)
+    }
+    NONE
+}
+
+/// Last direct child that is not a comment, or NONE.
+fn Tree.last_child(t: Tree, i: u64) -> u64 {
+    let last = NONE
+    let c = i + 1
+    while c < t.next(i) {
+        if !t.is_comment(c) { last = c }
+        c = t.next(c)
+    }
+    last
+}
+
+/// Is `i` a PSI `KtProperty`? A destructuring declaration is not one.
+fn Tree.is_property(t: Tree, i: u64) -> bool {
+    let k = t.kind(i)
+    (k == K_PROPERTY || k == K_WHEN_SUBJECT) && t.child(i, K_VARIABLE_DECLARATION) != NONE
+}
+
+/// The last node of a property: its own, or a getter or setter that the grammar made a sibling.
+fn Tree.property_tail(t: Tree, i: u64) -> u64 {
+    let tail = i
+    let s = t.sibling(i)
+    while s != NONE && (t.kind(s) == K_GETTER || t.kind(s) == K_SETTER) {
+        tail = s
+        s = t.sibling(s)
+    }
+    tail
+}
+
+/// `KtProperty.isTopLevel`.
+fn Tree.is_top_level(t: Tree, i: u64) -> bool { t.kind(t.parent(i)) == K_SOURCE_FILE }
+
+/// Is `i` directly in a class body?
+fn Tree.is_member(t: Tree, i: u64) -> bool {
+    let k = t.kind(t.parent(i))
+    k == K_CLASS_BODY || k == K_ENUM_BODY
+}
+
+/// `KtObjectDeclaration`, also the one of an object literal.
+fn is_object_kind(k: u16) -> bool { k == K_OBJECT || k == K_COMPANION || k == K_OBJECT_LITERAL }
+
+/// `containingClassOrObject`: the class that has `decl` as a member or primary constructor
+/// parameter, else NONE.
+fn Tree.containing_class_or_object(t: Tree, decl: u64) -> u64 {
+    let p = t.parent(decl)
+    let k = t.kind(p)
+    if k == K_CLASS_BODY || k == K_ENUM_BODY || t.kind(decl) == K_CLASS_PARAM && k == K_PRIMARY_CTOR { t.parent(p) } else { NONE }
+}
+
+/// The nearest strict `KtClass` ancestor (`containingClass()`), or NONE.
+fn Tree.containing_class(t: Tree, i: u64) -> u64 { t.ancestor(i, is_class_node) }
+
+/// Is the name of the class `owner` matched by an `excludeClassPattern`?
+fn Tree.class_matches(t: Tree, owner: u64, pattern: regex.Matcher) -> bool {
+    owner != NONE && pattern.matches(t.identifier_name(owner))
+}
+
+/// Is `i` inside the default value of a parameter?
+fn Tree.in_parameter_default(t: Tree, i: u64) -> bool {
+    let c = i
+    let p = t.parent(i)
+    while p != NONE {
+        if t.kind(p) == K_CLASS_PARAM { return true }
+        if t.kind(p) == K_PARAMS && t.kind(c) != K_PARAM && t.kind(c) != K_PARAM_MODIFIERS { return true }
+        c = p
+        p = t.parent(p)
+    }
+    false
+}
+
+/// The PSI `KtParameter` of a function or secondary constructor `parameter`: it starts at its
+/// modifiers and ends after its default value.
+fn Tree.parameter_spot(t: Tree, param: u64) -> Spot {
+    let first = param
+    let before = t.prev_sibling(param)
+    if before != NONE && t.kind(before) == K_PARAM_MODIFIERS { first = before }
+    let last = param
+    let eq = t.sibling(param)
+    if eq != NONE && t.kind(eq) == T_EQ && t.sibling(eq) != NONE { last = t.sibling(eq) }
+    Spot { pos: first, end: t.end(last), sig: first, elem: param }
+}
+
+/// The value of a `return`, or NONE.
+fn Tree.returned(t: Tree, jump: u64) -> u64 {
+    let value = t.sibling(jump + 1)
+    if value != NONE && t.kind(value) == K_LABEL { t.sibling(value) } else { value }
+}
+
+fn Tree.is_return(t: Tree, i: u64) -> bool {
+    t.kind(i) == K_JUMP && (t.kind(i + 1) == T_RETURN || t.kind(i + 1) == T_RETURN_AT)
+}
+
+/// Is `i` a PSI `KtBinaryExpression`?
+fn Tree.is_psi_binary(t: Tree, i: u64) -> bool {
+    let k = t.kind(i)
+    if k == K_CHECK_EXPRESSION {
+        let op = t.sibling(t.first_child(i))
+        return op != NONE && (t.text_is(op, "in") || t.text_is(op, "!in"))
+    }
+    k == K_ADDITIVE_EXPRESSION || k == K_MULTIPLICATIVE_EXPRESSION || k == K_COMPARISON_EXPRESSION ||
+        k == K_EQUALITY_EXPRESSION || k == K_CONJUNCTION_EXPRESSION || k == K_DISJUNCTION_EXPRESSION ||
+        k == K_ELVIS_EXPRESSION || k == K_INFIX_EXPRESSION || k == K_RANGE_EXPRESSION || k == K_ASSIGNMENT
+}
+
+/// The node to visit after the call `call` when its visitor does not call `super`: PSI keeps the
+/// receiver outside the call.
+fn Tree.after_call(t: Tree, call: u64) -> u64 {
+    let receiver = t.call_receiver(call)
+    if receiver != NONE { receiver } else { t.next(call) }
+}
+
+/// Is `call` a `.` or `?.` qualified call `receiver.name(...)`?
+fn Tree.selector_name(t: Tree, call: u64) -> u64 {
+    if t.kind(call) != K_CALL || t.kind(call + 1) != K_NAVIGATION { return NONE }
+    t.call_name(call)
+}
+
+fn Tree.package_without_backticks(t: Tree) -> str { std.text.replace(t.package_name(), "`", "") }
+
+/// `KtFile.fileNameWithoutSuffix`.
+fn name_without_suffix(name: str) -> str {
+    if name.ends_with(".common.kt") { return name[0u64..name.len() - 10].clone() }
+    if name.ends_with(".kt") { return name[0u64..name.len() - 3].clone() }
+    if name.ends_with(".kts") { return name[0u64..name.len() - 4].clone() }
+    name.clone()
+}
+
+/// Where the PSI `KtProperty` starts: at its KDoc, and in `when (val x = ...)` after the parenthesis.
+fn Tree.property_start(t: Tree, i: u64) -> u64 {
+    if t.kind(i) == K_WHEN_SUBJECT { t.start(t.sibling(t.first_child(i))) } else { t.start(t.comment_start(i)) }
+}
+
+/// The node where the PSI declaration `i` starts: Kotlin's parser binds to it the last KDoc before
+/// it, else, outside a block, the comments on their own lines that no blank line separates from it.
+fn Tree.comment_start(t: Tree, i: u64) -> u64 {
+    let parent = t.parent(i)
+    let before: Vec<u64> = Vec.new<u64>()
+    let c = parent + 1
+    while c < i {
+        if t.is_comment(c) { before.push(c) } else { before.clear() }
+        c = t.next(c)
+    }
+    let k = before.len()
+    while k > 0 {
+        k -= 1
+        if t.kind(before[k]) == K_BLOCK_COMMENT && t.is_kdoc(before[k]) { return before[k] }
+    }
+    // A local declaration takes a KDoc only.
+    let p = t.kind(parent)
+    if p != K_SOURCE_FILE && p != K_CLASS_BODY && p != K_ENUM_BODY { return i }
+    let result = i
+    k = before.len()
+    while k > 0 {
+        k -= 1
+        let comment = before[k]
+        if t.newlines_between(t.end(comment), t.start(result)) > 1 { break }
+        if t.starts_line(comment) { result = comment } else { break }
+    }
+    result
+}
+
+fn Tree.newlines_between(t: Tree, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for at in from..to { if t.src[at] == 10u8 { count += 1 } }
+    count
+}
+
+/// Is there only whitespace between the start of its line and `node`?
+fn Tree.starts_line(t: Tree, node: u64) -> bool {
+    let at = t.start(node)
+    while at > 0 && is_space(t.src[at - 1]) {
+        if t.src[at - 1] == 10u8 { return true }
+        at -= 1
+    }
+    at == 0
+}

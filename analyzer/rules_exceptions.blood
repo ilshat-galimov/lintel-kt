@@ -1,0 +1,392 @@
+namespace bloodlint
+
+// The exceptions rule set.
+
+fn exception_implemented(mut out: Vec<u8>) {
+    out.push(R_EXCEPTION_RAISED_IN_UNEXPECTED_LOCATION)
+    out.push(R_INSTANCE_OF_CHECK_FOR_EXCEPTION)
+    out.push(R_PRINT_STACK_TRACE)
+    out.push(R_RETHROW_CAUGHT_EXCEPTION)
+    out.push(R_SWALLOWED_EXCEPTION)
+    out.push(R_THROWING_EXCEPTION_FROM_FINALLY)
+    out.push(R_THROWING_EXCEPTIONS_WITHOUT_MESSAGE_OR_CAUSE)
+    out.push(R_THROWING_NEW_INSTANCE_OF_SAME_EXCEPTION)
+    out.push(R_TOO_GENERIC_EXCEPTION_CAUGHT)
+    out.push(R_TOO_GENERIC_EXCEPTION_THROWN)
+}
+
+fn exception_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    let t = f.t
+    // Rules whose visitor does not call `super` skip what is nested in what they visited.
+    let function_end: u64 = 0
+    let instance_end: u64 = 0
+    let finally_end: u64 = 0
+    let same_end: u64 = 0
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if is_function(k) && i >= function_end {
+            function_end = t.next(i)
+            raised_in_unexpected_location(run, f, mut out, i)
+        } else if k == K_CATCH {
+            too_generic_exception_caught(run, f, mut out, i)
+            swallowed_exception(run, f, mut out, i)
+            if i >= instance_end {
+                instance_end = t.next(i)
+                instance_of_check(run, f, mut out, i)
+            }
+            if i >= same_end {
+                same_end = t.next(i)
+                throwing_new_instance(run, f, mut out, i)
+            }
+        } else if k == K_FINALLY_BLOCK && i >= finally_end {
+            finally_end = t.next(i)
+            throwing_from_finally(run, f, mut out, i)
+        } else if k == K_TRY_EXPRESSION {
+            rethrow_caught_exception(run, f, mut out, i)
+        } else if k == K_CALL {
+            without_message_or_cause(run, f, mut out, i)
+        } else if k == K_JUMP && t.kind(i + 1) == T_THROW {
+            too_generic_exception_thrown(run, f, mut out, i)
+        }
+    }
+    print_stack_trace(run, f, mut out)
+}
+
+// ---- catch parameters
+
+/// The type written after `name:` of a catch clause, or NONE.
+fn Tree.catch_type(t: Tree, clause: u64) -> u64 {
+    let colon = t.child(clause, T_COLON)
+    if colon == NONE { NONE } else { t.sibling(colon) }
+}
+
+fn Tree.catch_name(t: Tree, clause: u64) -> str {
+    let name = t.child(clause, K_SIMPLE_ID)
+    if name == NONE { "" } else { t.text(name) }
+}
+
+/// Reports on the PSI `KtParameter` of a catch clause, which starts at its annotations.
+fn report_catch_parameter(run: Run, f: File, mut out: Vec<Finding>, r: u8, clause: u64, move message: str) {
+    let t = f.t
+    let open = t.child(clause, T_LPAREN)
+    let ty = t.catch_type(clause)
+    if open == NONE || ty == NONE { return }
+    let first = t.sibling(open)
+    if t.node_suppresses(clause, run.rules[r.to_u64()]) { return }
+    report_spot(run, f, mut out, r, Spot { pos: first, end: t.end(ty), sig: first, elem: clause }, message)
+}
+
+fn too_generic_exception_caught(run: Run, f: File, mut out: Vec<Finding>, clause: u64) {
+    if !f.enabled(R_TOO_GENERIC_EXCEPTION_CAUGHT) { return }
+    let t = f.t
+    let ty = t.catch_type(clause)
+    if ty == NONE || !t.text_in(ty, run.conf.too_generic_exception_caught_exception_names) { return }
+    if run.re.too_generic_exception_caught_allowed_exception_name_regex.matches(t.catch_name(clause)) { return }
+    report_catch_parameter(run, f, mut out, R_TOO_GENERIC_EXCEPTION_CAUGHT, clause,
+        "The caught exception is too generic. Prefer catching specific exceptions to the case that is currently handled.")
+}
+
+// ---- SwallowedException
+
+/// A PSI `KtNameReferenceExpression` or the reference inside a type.
+fn Tree.is_reference(t: Tree, i: u64) -> bool {
+    let k = t.kind(i)
+    if k == K_TYPE_ID || k == K_INTERPOLATED_IDENTIFIER { return true }
+    if k != K_SIMPLE_ID { return false }
+    // Names of declarations and labels are not references.
+    let p = t.kind(t.parent(i))
+    p != K_VARIABLE_DECLARATION && p != K_PARAM && p != K_FUN && p != K_IMPORT_ALIAS
+}
+
+fn swallowed_exception(run: Run, f: File, mut out: Vec<Finding>, clause: u64) {
+    if !f.enabled(R_SWALLOWED_EXCEPTION) { return }
+    let t = f.t
+    let ty = t.catch_type(clause)
+    let name_node = t.child(clause, K_SIMPLE_ID)
+    if ty == NONE || name_node == NONE { return }
+    let type_text = lower_ascii(t.text(ty))
+    let ignored: Vec<str> = run.conf.swallowed_exception_ignored_exception_types.map { s => without_stars(s) }
+    for entry in ignored { if type_text.contains(lower_ascii(entry)) { return } }
+    let brace = t.block_of(clause)
+    let name = t.text(name_node)
+    if brace == NONE { return }
+    let used = false
+    for i in brace..t.next(clause) {
+        if t.is_reference(i) && (t.text_is(i, name) || t.text_in(i, ignored)) {
+            used = true
+            break
+        }
+    }
+    if used && !t.rethrows_only_parts(clause, brace, name) { return }
+    if run.re.swallowed_exception_allowed_exception_name_regex.matches(name) { return }
+    report_catch_parameter(run, f, mut out, R_SWALLOWED_EXCEPTION, clause,
+        "The caught exception is swallowed. The original exception could be lost.")
+}
+
+fn without_stars(s: str) -> str {
+    let from: u64 = if s.starts_with("*") { 1 } else { 0 }
+    let to = if s.ends_with("*") && s.len() > from { s.len() - 1 } else { s.len() }
+    s[from..to].clone()
+}
+
+/// Is there a `throw` whose references to the exception are all `e.something`?
+fn Tree.rethrows_only_parts(t: Tree, clause: u64, brace: u64, name: str) -> bool {
+    for i in brace..t.next(clause) {
+        if t.kind(i) != T_THROW { continue }
+        let jump = t.parent(i)
+        let references: u64 = 0
+        let other = false
+        for r in (i + 1)..t.next(jump) {
+            if !t.is_reference(r) { continue }
+            let qualified = false
+            if t.text_is(r, name) {
+                qualified = t.is_dot_receiver(r)
+            } else {
+                let value = t.variable_value(clause, r, t.text(r), name)
+                if value == NONE { continue }
+                qualified = t.is_dot_qualified(value)
+            }
+            references += 1
+            if !qualified { other = true }
+        }
+        if references > 0 && !other { return true }
+    }
+    false
+}
+
+/// Is `node` the receiver of a `.` qualified expression?
+fn Tree.is_dot_receiver(t: Tree, node: u64) -> bool {
+    let p = t.parent(node)
+    t.kind(p) == K_NAVIGATION && node == p + 1 && t.is_dot_navigation(p)
+}
+
+fn Tree.is_dot_navigation(t: Tree, nav: u64) -> bool {
+    let suffix = t.child(nav, K_NAV_SUFFIX)
+    suffix != NONE && t.child(suffix, T_DOT) != NONE
+}
+
+/// Is `node` a PSI `KtDotQualifiedExpression`?
+fn Tree.is_dot_qualified(t: Tree, node: u64) -> bool {
+    if t.kind(node) == K_NAVIGATION { return t.is_dot_navigation(node) }
+    t.kind(node) == K_CALL && t.kind(node + 1) == K_NAVIGATION && t.is_dot_navigation(node + 1)
+}
+
+/// The initializer of a variable `variable` in the blocks around `at`, up to the catch body, that
+/// is the exception itself or a member of it; else NONE.
+fn Tree.variable_value(t: Tree, clause: u64, at: u64, variable: str, name: str) -> u64 {
+    let block = t.parent(at)
+    while block != NONE && block >= clause {
+        if t.kind(block) == K_STATEMENTS || block == clause {
+            for p in (block + 1)..t.next(block) {
+                // `when (val x = ...)` declares a property too.
+                if t.kind(p) != K_PROPERTY && t.kind(p) != K_WHEN_SUBJECT || t.name(p) != variable { continue }
+                let eq = t.child(p, T_EQ)
+                if eq != NONE {
+                    let value = t.sibling(eq)
+                    if value != NONE {
+                        if t.is_dot_qualified(value) {
+                            let receiver = if t.kind(value) == K_CALL { value + 2 } else { value + 1 }
+                            if t.text_is(receiver, name) { return value }
+                        } else if t.text_is(value, name) {
+                            return value
+                        }
+                    }
+                }
+                break
+            }
+        }
+        if block == clause { break }
+        block = t.parent(block)
+    }
+    NONE
+}
+
+// ---- other catch rules
+
+fn instance_of_check(run: Run, f: File, mut out: Vec<Finding>, clause: u64) {
+    if !f.enabled(R_INSTANCE_OF_CHECK_FOR_EXCEPTION) { return }
+    let t = f.t
+    let brace = t.block_of(clause)
+    let name = t.catch_name(clause)
+    if brace == NONE || name.is_empty() { return }
+    for i in brace..t.next(clause) {
+        let k = t.kind(i)
+        let check = k == K_CHECK_EXPRESSION && t.child(i, T_IS) != NONE ||
+            k == K_AS_EXPRESSION && t.child(i, T_AS) != NONE
+        if check && t.kind(i + 1) == K_SIMPLE_ID && t.text_is(i + 1, name) {
+            report(run, f, mut out, R_INSTANCE_OF_CHECK_FOR_EXCEPTION, i,
+                "Instead of catching for a general exception type and checking for a specific exception type, use multiple catch blocks.")
+        }
+    }
+}
+
+/// The expression a `throw` jump throws, or NONE.
+fn Tree.thrown(t: Tree, jump: u64) -> u64 { t.sibling(jump + 1) }
+
+fn throwing_new_instance(run: Run, f: File, mut out: Vec<Finding>, clause: u64) {
+    if !f.enabled(R_THROWING_NEW_INSTANCE_OF_SAME_EXCEPTION) { return }
+    let t = f.t
+    let brace = t.block_of(clause)
+    let ty = t.catch_type(clause)
+    let name = t.catch_name(clause)
+    if brace == NONE || ty == NONE { return }
+    let type_text = t.text(ty)
+    for i in brace..t.next(clause) {
+        if t.kind(i) != T_THROW { continue }
+        let jump = t.parent(i)
+        let value = t.thrown(jump)
+        if value == NONE || t.kind(value) != K_CALL || t.kind(value + 1) != K_SIMPLE_ID { continue }
+        if !t.text_is(value + 1, type_text) { continue }
+        let args = t.value_arguments(value)
+        if args.len() != 1 || !t.text_is(args[0], name) || t.trailing_lambda(value) != NONE { continue }
+        report(run, f, mut out, R_THROWING_NEW_INSTANCE_OF_SAME_EXCEPTION, jump,
+            "Avoid catch blocks that rethrow a caught exception wrapped inside a new instance of the same exception.")
+        return
+    }
+}
+
+/// The first statement of the block opened at `brace`, or NONE.
+fn Tree.first_statement(t: Tree, brace: u64) -> u64 {
+    let next = t.sibling(brace)
+    if next == NONE || t.kind(next) != K_STATEMENTS { NONE } else { next + 1 }
+}
+
+fn rethrow_caught_exception(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    if !f.enabled(R_RETHROW_CAUGHT_EXCEPTION) { return }
+    let t = f.t
+    // The throws of the trailing catch clauses that all only rethrow.
+    let violations: Vec<u64> = Vec.new<u64>()
+    let c = node + 1
+    while c < t.next(node) {
+        if t.kind(c) == K_CATCH {
+            let brace = t.block_of(c)
+            let first = if brace == NONE { NONE } else { t.first_statement(brace) }
+            let rethrow = false
+            if first != NONE && t.kind(first) == K_JUMP && t.kind(first + 1) == T_THROW {
+                let value = t.thrown(first)
+                rethrow = value != NONE && t.text_is(value, t.catch_name(c))
+            }
+            if rethrow { violations.push(first) } else { violations.clear() }
+        }
+        c = t.next(c)
+    }
+    for jump in violations {
+        report(run, f, mut out, R_RETHROW_CAUGHT_EXCEPTION, jump, "Do not rethrow a caught exception of the same type.")
+    }
+}
+
+// ---- throws
+
+fn throwing_from_finally(run: Run, f: File, mut out: Vec<Finding>, block: u64) {
+    if !f.enabled(R_THROWING_EXCEPTION_FROM_FINALLY) { return }
+    let t = f.t
+    for i in block..t.next(block) {
+        if t.kind(i) == T_THROW {
+            report(run, f, mut out, R_THROWING_EXCEPTION_FROM_FINALLY, t.parent(i),
+                "Do not throw an exception within a finally statement. This can discard exceptions and is confusing.")
+        }
+    }
+}
+
+fn raised_in_unexpected_location(run: Run, f: File, mut out: Vec<Finding>, function: u64) {
+    if !f.enabled(R_EXCEPTION_RAISED_IN_UNEXPECTED_LOCATION) { return }
+    let t = f.t
+    let name = t.name_node(function)
+    if name == NONE || !t.text_in(name, run.conf.exception_raised_in_unexpected_location_method_names) { return }
+    let body = t.child(function, K_FUN_BODY)
+    if body == NONE || !t.has_descendant(body, T_THROW) { return }
+    report_decl(run, f, mut out, R_EXCEPTION_RAISED_IN_UNEXPECTED_LOCATION, function,
+        "This method is not expected to throw exceptions. This can cause weird behavior.")
+}
+
+fn too_generic_exception_thrown(run: Run, f: File, mut out: Vec<Finding>, jump: u64) {
+    if !f.enabled(R_TOO_GENERIC_EXCEPTION_THROWN) { return }
+    let t = f.t
+    let value = t.thrown(jump)
+    if value == NONE { return }
+    // `referenceExpression()`: the callee of a call, the selector of a qualified name.
+    let name = value
+    if t.kind(value) == K_CALL {
+        if t.kind(value + 1) != K_SIMPLE_ID { return }
+        name = value + 1
+    } else if t.kind(value) == K_NAVIGATION {
+        let last = t.last_suffix(value)
+        if last == NONE { return }
+        name = t.child(last, K_SIMPLE_ID)
+        if name == NONE { return }
+    }
+    if !t.text_in(name, run.conf.too_generic_exception_thrown_exception_names) { return }
+    report(run, f, mut out, R_TOO_GENERIC_EXCEPTION_THROWN, jump,
+        "${t.text(name)} is a too generic Exception. Prefer throwing specific exceptions that indicate a specific error case.")
+}
+
+fn without_message_or_cause(run: Run, f: File, mut out: Vec<Finding>, call: u64) {
+    if !f.enabled(R_THROWING_EXCEPTIONS_WITHOUT_MESSAGE_OR_CAUSE) { return }
+    let t = f.t
+    let name = t.call_name(call)
+    if name == NONE || t.trailing_lambda(call) != NONE || !t.value_arguments(call).is_empty() { return }
+    for i in 0..run.conf.throwing_exceptions_without_message_or_cause_exceptions.len() {
+        if t.text_is_ignoring_case(name, run.conf.throwing_exceptions_without_message_or_cause_exceptions[i]) {
+            report_call(run, f, mut out, R_THROWING_EXCEPTIONS_WITHOUT_MESSAGE_OR_CAUSE, call,
+                "A call to the default constructor of an exception was detected. Instead one of the constructor overloads should be called. This allows to provide more meaningful exceptions.")
+            return
+        }
+    }
+}
+
+// ---- PrintStackTrace
+
+const STACK_MESSAGE: str = "Do not print a stack trace. These debug statements should be removed or replaced with a logger."
+
+/// Neither a call nor a catch clause is searched any further, except the receiver of a call.
+fn print_stack_trace(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_PRINT_STACK_TRACE) { return }
+    let t = f.t
+    let i: u64 = 0
+    while i < t.n {
+        let k = t.kind(i)
+        if k == K_CALL {
+            let name = t.call_name(i)
+            let receiver = t.call_receiver(i)
+            if name != NONE && receiver != NONE && t.text_is(name, "dumpStack") && t.text_is(receiver, "Thread") {
+                report_call(run, f, mut out, R_PRINT_STACK_TRACE, i, STACK_MESSAGE.clone())
+            }
+            i = if receiver != NONE { receiver } else { t.next(i) }
+            continue
+        }
+        if k == K_CATCH {
+            printed_in_catch(run, f, mut out, i)
+            i = t.next(i)
+            continue
+        }
+        // The arguments of a call are skipped once its receiver is done.
+        i = t.after_receiver(i)
+    }
+}
+
+/// The node to visit after `i` in preorder, jumping over call suffixes.
+fn Tree.after_receiver(t: Tree, i: u64) -> u64 {
+    let next = i + 1
+    while next < t.n && t.kind(next) == K_CALL_SUFFIX && t.kind(t.parent(next)) == K_CALL { next = t.next(next) }
+    next
+}
+
+fn printed_in_catch(run: Run, f: File, mut out: Vec<Finding>, clause: u64) {
+    let t = f.t
+    let brace = t.block_of(clause)
+    let name = t.catch_name(clause)
+    if brace == NONE || name.is_empty() { return }
+    for i in brace..t.next(clause) {
+        if t.kind(i) != K_SIMPLE_ID || !t.text_is(i, name) { continue }
+        let nav = t.parent(i)
+        if t.kind(nav) != K_NAVIGATION || i != nav + 1 || t.kind(t.parent(nav)) != K_CALL { continue }
+        let suffix = t.child(nav, K_NAV_SUFFIX)
+        if suffix == NONE { continue }
+        // `e.printStackTrace(` without whitespace.
+        if t.start(suffix) != t.end(i) { continue }
+        let selector = t.child(suffix, K_SIMPLE_ID)
+        if selector == NONE || !t.text_is(selector, "printStackTrace") || t.start(selector) != t.start(suffix) + if t.child(suffix, T_DOT) != NONE { 1u64 } else { 2u64 } { continue }
+        if t.end(selector) >= t.src.len() || t.src[t.end(selector)] != 40u8 { continue }
+        report(run, f, mut out, R_PRINT_STACK_TRACE, i, STACK_MESSAGE.clone())
+    }
+}

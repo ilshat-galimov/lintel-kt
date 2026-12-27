@@ -1,0 +1,13 @@
+// Prints each project's directory and its main compile classpath closure over project dependencies.
+gradle.projectsEvaluated { g ->
+    def out = new File(System.getProperty('dumpDir')); out.mkdirs()
+    def deps = { p, n -> def c = p.configurations.findByName(n); c == null ? [] : c.allDependencies.findAll { it instanceof ProjectDependency }.collect { g.rootProject.project(it.path) } }
+    new File(out, 'modules.tsv').text = g.rootProject.allprojects.findAll { it != g.rootProject }.collect { "${it.path}\t${g.rootProject.projectDir.toPath().relativize(it.projectDir.toPath())}" }.sort().join('\n') + '\n'
+    def rows = []
+    g.rootProject.allprojects.each { p ->
+        def seen = new LinkedHashSet(deps(p, 'compileClasspath')); def direct = new HashSet(seen); def q = new ArrayDeque(seen)
+        while (q) { deps(q.poll(), 'apiElements').each { if (seen.add(it)) q.add(it) } }
+        seen.each { rows << "${p.path}\t${it.path}\t${direct.contains(it) ? 'direct' : 'transitive'}" }
+    }
+    new File(out, 'closure.tsv').text = rows.sort().join('\n') + '\n'
+}

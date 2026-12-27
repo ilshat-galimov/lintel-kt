@@ -1,0 +1,176 @@
+namespace bloodlint
+
+// detekt's Signatures.kt: the signature part of a baseline id `Rule:File.kt$signature`.
+
+/// Appends `src[from..to]` with newlines as spaces and runs of two or more whitespace collapsed
+/// to one space.
+fn Tree.collapsed(t: Tree, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let i = from
+    while i < to {
+        let b = t.src[i]
+        if !is_space(b) {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let j = i
+        let count: u64 = 0
+        while j < to && is_space(t.src[j]) {
+            // CRLF is normalised to LF before detekt sees the text.
+            if t.src[j] != 13u8 { count += 1 }
+            j += 1
+        }
+        if count >= 2 || b == 10u8 { out.push_byte(32u8) } else if count == 1 { out.push_byte(b) }
+        i = j
+    }
+}
+
+/// `nameAsSafeName` of a class or object.
+fn Tree.safe_name(t: Tree, i: u64) -> str {
+    if t.kind(i) == K_OBJECT_LITERAL { return "<no name provided>" }
+    let name = t.name(i)
+    if name.is_empty() { "<no name provided>" } else { name }
+}
+
+/// The last segment of a `user_type`, without type arguments.
+fn Tree.referenced_name(t: Tree, user_type: u64) -> str {
+    let last = NONE
+    let c = user_type + 1
+    while c < t.next(user_type) {
+        if t.kind(c) == K_TYPE_ID { last = c }
+        c = t.next(c)
+    }
+    if last == NONE { "" } else { t.text(last) }
+}
+
+fn Tree.class_signature(t: Tree, i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(t.safe_name(i))
+    let params = t.child(i, K_TYPE_PARAMETERS)
+    if params != NONE {
+        out.push_byte(60u8)
+        let c = params + 1
+        let first = true
+        while c < t.next(params) {
+            if t.kind(c) == K_TYPE_PARAMETER {
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_bytes(t.src.view_of()[t.start(c)..t.end(c)])
+            }
+            c = t.next(c)
+        }
+        out.push_byte(62u8)
+    }
+    let colon = false
+    let c = i + 1
+    while c < t.next(i) {
+        if t.kind(c) == K_DELEGATION_SPECIFIER {
+            if !colon { out.push_str(" : ") }
+            colon = true
+            let entry = c + 1
+            if t.kind(entry) == K_CTOR_INVOCATION || t.kind(entry) == K_EXPLICIT_DELEGATION {
+                entry = t.child(entry, K_USER_TYPE)
+            }
+            if entry != NONE && t.kind(entry) == K_NULLABLE_TYPE { entry = t.child(entry, K_USER_TYPE) }
+            if entry != NONE && t.kind(entry) == K_USER_TYPE { out.push_str(t.referenced_name(entry)) }
+        }
+        c = t.next(c)
+    }
+    // An enum entry with arguments calls the constructor of its enum.
+    if t.kind(i) == K_ENUM_ENTRY && t.child(i, K_VALUE_ARGUMENTS) != NONE {
+        let enumeration = t.enclosing_class(i)
+        if enumeration != NONE { out.push_str(" : ${t.safe_name(enumeration)}") }
+    }
+    let joined = std.text.from_utf8_lossy(out.view_of())
+    let clean = std.bytes.Bytes.new()
+    collapse_str(joined, mut clean)
+    std.text.from_utf8_lossy(clean.view_of())
+}
+
+fn collapse_str(s: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_space(b) {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let j = i
+        let count: u64 = 0
+        while j < s.len() && is_space(s.byte(j)) {
+            if s.byte(j) != 13u8 { count += 1 }
+            j += 1
+        }
+        if count >= 2 || b == 10u8 { out.push_byte(32u8) } else if count == 1 { out.push_byte(b) }
+        i = j
+    }
+}
+
+/// End of the return type of a function, else of its parameter list.
+fn Tree.header_end(t: Tree, function: u64) -> u64 {
+    let params = t.child(function, K_PARAMS)
+    if params == NONE { return t.end(function) }
+    let colon = t.sibling(params)
+    if colon != NONE && t.kind(colon) == T_COLON {
+        let ty = t.sibling(colon)
+        // `suspend` and annotations of the type are a sibling before it.
+        if ty != NONE && t.kind(ty) == K_TYPE_MODIFIERS && t.sibling(ty) != NONE { ty = t.sibling(ty) }
+        if ty != NONE { return t.end(ty) }
+    }
+    t.end(params)
+}
+
+/// `packageFqName` of the file.
+fn Tree.package_name(t: Tree) -> str {
+    let p = t.child(0, K_PACKAGE)
+    if p == NONE { return "" }
+    let id = t.child(p, K_IDENTIFIER)
+    if id == NONE { return "" }
+    let out = ""
+    let c = id + 1
+    while c < t.next(id) {
+        if t.kind(c) == K_SIMPLE_ID {
+            if !out.is_empty() { out.push(".") }
+            out.push(t.text(c))
+        }
+        c = t.next(c)
+    }
+    out
+}
+
+/// `buildFullSignature` of the element `sig`; `from..to` is its text for elements that are not a
+/// function, class or file. An empty range on an object literal signs the declaration inside it.
+fn Tree.signature(t: Tree, file_name: str, sig: u64, from: u64, to: u64) -> str {
+    t.signature_under(file_name, sig, from, to, t.parent(sig))
+}
+
+/// `signature` for an element whose PSI parent is `under`.
+fn Tree.signature_under(t: Tree, file_name: str, sig: u64, from: u64, to: u64, under: u64) -> str {
+    let own = std.bytes.Bytes.new()
+    let k = t.kind(sig)
+    if is_function(k) {
+        let start = sig
+        // Comments before the first token are skipped.
+        t.collapsed(t.start(start), t.header_end(sig), mut own)
+    } else if is_classlike(k) && (k != K_OBJECT_LITERAL || from == to) {
+        own.push_str(t.class_signature(sig))
+    } else if k == K_SOURCE_FILE {
+        collapse_str("${t.package_name()}.$file_name", mut own)
+    } else {
+        t.collapsed(from, to, mut own)
+    }
+    let parents = ""
+    let p = under
+    while p != NONE {
+        if is_classlike(t.kind(p)) {
+            let name = t.safe_name(p)
+            parents = if parents.is_empty() { name } else { "$name.$parents" }
+        }
+        p = t.parent(p)
+    }
+    let out = std.text.from_utf8_lossy(own.view_of())
+    if !parents.is_empty() { out = "$parents$$$out" }
+    if !out.starts_with(file_name) { out = "$file_name$$$out" }
+    out
+}

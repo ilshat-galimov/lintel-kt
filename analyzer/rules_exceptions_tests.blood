@@ -1,0 +1,48 @@
+namespace bloodlint
+
+fn caught(body: str) -> str { "fun f() {\n    try { a() } catch (e: Exception) { $body }\n}\n" }
+
+test "TooGenericExceptionCaught" {
+    provide { Ktp } {
+        assert lines(caught(""), R_TOO_GENERIC_EXCEPTION_CAUGHT) == "2;"
+        assert lines("fun f() {\n    try {} catch (e: java.lang.Exception) {}\n    try {} catch (ignored: Exception) {}\n}\n", R_TOO_GENERIC_EXCEPTION_CAUGHT) == ""
+        assert lines("fun f() {\n    try {} catch (@Suppress(\"TooGenericExceptionCaught\") e: Error) { try {} catch (x: Error) {} }\n}\n", R_TOO_GENERIC_EXCEPTION_CAUGHT) == "2;"
+    }
+}
+
+test "SwallowedException" {
+    provide { Ktp } {
+        assert lines(caught("b()"), R_SWALLOWED_EXCEPTION) == "2;"
+        assert lines(caught("throw X(e.message)"), R_SWALLOWED_EXCEPTION) == "2;"
+        assert lines(caught("when (val c = e.cause) { else -> throw c }"), R_SWALLOWED_EXCEPTION) == "2;"
+        assert lines(caught("throw X(e)"), R_SWALLOWED_EXCEPTION) == ""
+        assert lines(caught("log(\"$$e\")"), R_SWALLOWED_EXCEPTION) == ""
+    }
+}
+
+test "catch clause rules" {
+    provide { Ktp } {
+        assert lines(caught("if (e is X) {}"), R_INSTANCE_OF_CHECK_FOR_EXCEPTION) == "2;"
+        assert lines(caught("if (x is X) {}; e as? X"), R_INSTANCE_OF_CHECK_FOR_EXCEPTION) == ""
+        assert lines(caught("e.printStackTrace()"), R_PRINT_STACK_TRACE) == "2;"
+        assert lines(in_fun("x.use { try {} catch (e: E) { e.printStackTrace() } }"), R_PRINT_STACK_TRACE) == ""
+        assert lines(in_fun("Thread.dumpStack()"), R_PRINT_STACK_TRACE) == "2;"
+        assert lines(caught("throw e"), R_RETHROW_CAUGHT_EXCEPTION) == "2;"
+        assert lines(caught("b(); throw e"), R_RETHROW_CAUGHT_EXCEPTION) == ""
+        assert lines(caught("throw Exception(e)"), R_THROWING_NEW_INSTANCE_OF_SAME_EXCEPTION) == "2;"
+        assert lines(caught("throw Exception(\"m\", e)"), R_THROWING_NEW_INSTANCE_OF_SAME_EXCEPTION) == ""
+    }
+}
+
+test "throw rules" {
+    provide { Ktp } {
+        assert lines("fun toString(): String {\n    throw X()\n}\n", R_EXCEPTION_RAISED_IN_UNEXPECTED_LOCATION) == "1;"
+        assert lines(in_fun("throw X()"), R_EXCEPTION_RAISED_IN_UNEXPECTED_LOCATION) == ""
+        assert lines(in_fun("try { a() } finally { throw X() }"), R_THROWING_EXCEPTION_FROM_FINALLY) == "2;"
+        assert lines(in_fun("try { throw X() } finally { a() }"), R_THROWING_EXCEPTION_FROM_FINALLY) == ""
+        assert lines(in_fun("throw IllegalStateException()"), R_THROWING_EXCEPTIONS_WITHOUT_MESSAGE_OR_CAUSE) == "2;"
+        assert lines(in_fun("throw IllegalStateException(\"m\")"), R_THROWING_EXCEPTIONS_WITHOUT_MESSAGE_OR_CAUSE) == ""
+        assert lines(in_fun("throw RuntimeException(\"m\")"), R_TOO_GENERIC_EXCEPTION_THROWN) == "2;"
+        assert lines(in_fun("throw java.lang.RuntimeException(\"m\")"), R_TOO_GENERIC_EXCEPTION_THROWN) == ""
+    }
+}

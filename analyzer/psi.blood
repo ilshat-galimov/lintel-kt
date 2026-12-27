@@ -1,0 +1,313 @@
+namespace bloodlint
+
+// PSI-like helpers over the tree-sitter tree. A node is its preorder index; NONE means absent.
+
+fn is_class_or_object(k: u16) -> bool { is_classlike(k) }
+fn is_function_or_class(k: u16) -> bool { is_function(k) || is_classlike(k) }
+fn is_class_node(k: u16) -> bool { k == K_CLASS || k == K_ENUM_ENTRY }
+fn is_object_literal(k: u16) -> bool { k == K_OBJECT_LITERAL }
+
+// ---- names
+
+/// The identifier that names a declaration, parameter or property, or NONE.
+fn Tree.name_node(t: Tree, i: u64) -> u64 {
+    let k = t.kind(i)
+    if k == K_FUN || k == K_ENUM_ENTRY || k == K_PARAM || k == K_CLASS_PARAM || k == K_VARIABLE_DECLARATION {
+        return t.child(i, K_SIMPLE_ID)
+    }
+    if k == K_PROPERTY || k == K_WHEN_SUBJECT {
+        let v = t.child(i, K_VARIABLE_DECLARATION)
+        return if v == NONE { NONE } else { t.child(v, K_SIMPLE_ID) }
+    }
+    t.child(i, K_TYPE_ID)
+}
+
+/// `KtNamedDeclaration.name`, without backticks; "" when the declaration has no name.
+fn Tree.name(t: Tree, i: u64) -> str {
+    let n = t.name_node(i)
+    if n == NONE {
+        return if t.kind(i) == K_COMPANION { "Companion" } else { "" }
+    }
+    std.text.replace(t.text(n), "`", "")
+}
+
+// ---- modifiers and annotations
+
+fn Tree.is_override(t: Tree, i: u64) -> bool { t.has_modifier(i, "override") }
+fn Tree.is_open(t: Tree, i: u64) -> bool { t.has_modifier(i, "open") }
+fn Tree.is_private(t: Tree, i: u64) -> bool { t.has_modifier(i, "private") }
+
+/// Annotation nodes of the declaration `i`, in source order. For a `parameter` they sit in the
+/// preceding `parameter_modifiers` sibling.
+fn Tree.annotations(t: Tree, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if t.kind(i) == K_PARAM {
+        let m = t.prev_sibling(i)
+        if m != NONE && t.kind(m) == K_PARAM_MODIFIERS { t.add_annotations(m, mut out) }
+    }
+    t.add_annotations(i, mut out)
+    out
+}
+
+fn Tree.add_annotations(t: Tree, node: u64, mut out: Vec<u64>) {
+    let c = node + 1
+    while c < t.next(node) {
+        let k = t.kind(c)
+        if k == K_ANNOTATION || k == K_FILE_ANNOTATION { out.push(c) }
+        else if k == K_MODIFIERS || k == K_PARAM_MODIFIERS && t.kind(node) != K_PARAMS { t.add_annotations(c, mut out) }
+        c = t.next(c)
+    }
+}
+
+/// The `user_type` nodes an annotation node names (`@A`, `@A(x)`, `@[A B]`).
+fn Tree.annotation_types(t: Tree, ann: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let c = ann + 1
+    while c < t.next(ann) {
+        if t.kind(c) == K_USER_TYPE { out.push(c) }
+        if t.kind(c) == K_CTOR_INVOCATION {
+            let name = t.child(c, K_USER_TYPE)
+            if name != NONE { out.push(name) }
+        }
+        c = t.next(c)
+    }
+    out
+}
+
+/// Is `i` annotated with an annotation whose simple name is `simple`?
+fn Tree.has_annotation(t: Tree, i: u64, simple: str) -> bool {
+    for ann in t.annotations(i) {
+        for ty in t.annotation_types(ann) {
+            let text = t.text(ty)
+            if text == simple || text.ends_with(".$simple") { return true }
+        }
+    }
+    false
+}
+
+// ---- parameters, arguments, calls
+
+/// `parameter` or `class_parameter` nodes of a parameter list or primary constructor.
+fn Tree.parameters(t: Tree, list: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let c = list + 1
+    while c < t.next(list) {
+        if t.kind(c) == K_PARAM || t.kind(c) == K_CLASS_PARAM { out.push(c) }
+        c = t.next(c)
+    }
+    out
+}
+
+fn Tree.has_default(t: Tree, param: u64) -> bool {
+    if t.kind(param) == K_CLASS_PARAM { return t.child(param, T_EQ) != NONE }
+    // The default value of a function `parameter` is its sibling.
+    let after = t.sibling(param)
+    after != NONE && t.kind(after) == T_EQ
+}
+
+/// The last `navigation_suffix` of a navigation expression, or NONE.
+fn Tree.last_suffix(t: Tree, nav: u64) -> u64 {
+    let last = NONE
+    let c = nav + 1
+    while c < t.next(nav) {
+        if t.kind(c) == K_NAV_SUFFIX { last = c }
+        c = t.next(c)
+    }
+    last
+}
+
+/// The callee name of a `call_expression` (`c` in `a.b.c(x)`), or NONE.
+fn Tree.call_name(t: Tree, call: u64) -> u64 {
+    let callee = call + 1
+    let k = t.kind(callee)
+    if k == K_SIMPLE_ID { return callee }
+    if k != K_NAVIGATION { return NONE }
+    let last = t.last_suffix(callee)
+    if last == NONE { NONE } else { t.child(last, K_SIMPLE_ID) }
+}
+
+/// Where the PSI `KtCallExpression` of a `call_expression` starts: PSI keeps the receiver outside
+/// the call, so `a.b.c(x)` starts at `c`.
+fn Tree.call_start(t: Tree, call: u64) -> u64 {
+    let name = t.call_name(call)
+    if name == NONE { call } else { name }
+}
+
+/// The receiver of a qualified call (`a.b` in `a.b.c(x)`), or NONE.
+fn Tree.call_receiver(t: Tree, call: u64) -> u64 {
+    let callee = call + 1
+    if t.kind(callee) != K_NAVIGATION { return NONE }
+    callee + 1
+}
+
+/// `value_argument` nodes inside the parentheses of a call or constructor invocation.
+fn Tree.value_arguments(t: Tree, call: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let holder = t.child(call, K_CALL_SUFFIX)
+    if holder == NONE { holder = call }
+    let args = t.child(holder, K_VALUE_ARGUMENTS)
+    if args == NONE { return out }
+    let c = args + 1
+    while c < t.next(args) {
+        if t.kind(c) == K_VALUE_ARGUMENT { out.push(c) }
+        c = t.next(c)
+    }
+    out
+}
+
+/// The trailing `annotated_lambda` of a call, or NONE.
+fn Tree.trailing_lambda(t: Tree, call: u64) -> u64 {
+    let suffix = t.child(call, K_CALL_SUFFIX)
+    if suffix == NONE { NONE } else { t.child(suffix, K_ANNOTATED_LAMBDA) }
+}
+
+/// The value of a string literal without interpolation, else `.None`. Escapes are kept as written.
+fn Tree.string_value(t: Tree, i: u64) -> Option<str> {
+    if t.kind(i) != K_STRING { return .None }
+    let c = i + 1
+    while c < t.next(i) {
+        if t.kind(c) != K_STRING_CONTENT && t.kind(c) != K_CHARACTER_ESCAPE_SEQ && !t.is_leaf(c) { return .None }
+        c = t.next(c)
+    }
+    let text = t.text(i)
+    let q: u64 = if text.starts_with("\"\"\"") { 3 } else { 1 }
+    if text.len() < 2 * q { return .None }
+    .Some(text[q..text.len() - q].clone())
+}
+
+// ---- enclosing elements and bodies
+
+/// Nearest strict ancestor that is a class, object or enum entry, or NONE.
+fn Tree.enclosing_class(t: Tree, i: u64) -> u64 { t.ancestor(i, is_class_or_object) }
+/// Nearest strict ancestor that is a named or anonymous function, or NONE.
+fn Tree.enclosing_function(t: Tree, i: u64) -> u64 { t.ancestor(i, is_function) }
+
+fn Tree.is_interface(t: Tree, i: u64) -> bool { t.kind(i) == K_CLASS && t.child(i, T_INTERFACE) != NONE }
+
+fn Tree.is_enum(t: Tree, i: u64) -> bool { t.kind(i) == K_CLASS && t.child(i, K_ENUM_BODY) != NONE }
+
+/// `class_body` or `enum_class_body`, or NONE.
+fn Tree.class_body(t: Tree, i: u64) -> u64 {
+    let body = t.child(i, K_CLASS_BODY)
+    if body != NONE { body } else { t.child(i, K_ENUM_BODY) }
+}
+
+/// The body block or expression of a function, or NONE. A block is its `function_body`.
+fn Tree.body_of(t: Tree, function: u64) -> u64 {
+    let body = t.child(function, K_FUN_BODY)
+    if body == NONE { return NONE }
+    if t.kind(body + 1) != T_EQ { return body }
+    t.sibling(body + 1)
+}
+
+fn Tree.is_block_body(t: Tree, body: u64) -> bool {
+    body != NONE && body + 1 < t.next(body) && t.kind(body + 1) == T_LBRACE
+}
+
+// ---- blocks
+//
+// The grammar has no block node: a KtBlockExpression is a `{` token together with its following
+// siblings up to `}`. Blocks are identified by that `{` token.
+
+/// The `{` of the block that is a direct child of `node` (function_body, control_structure_body,
+/// catch_block, finally_block, try_expression, anonymous_initializer, secondary_constructor), or NONE.
+fn Tree.block_of(t: Tree, node: u64) -> u64 {
+    if node == NONE { NONE } else { t.child(node, T_LBRACE) }
+}
+
+/// The `}` that closes the block opened at `brace`, or NONE.
+fn Tree.closing_brace(t: Tree, brace: u64) -> u64 {
+    let p = t.parent(brace)
+    let c = t.next(brace)
+    while c < t.next(p) {
+        if t.kind(c) == T_RBRACE { return c }
+        c = t.next(c)
+    }
+    NONE
+}
+
+fn Tree.block_end(t: Tree, brace: u64) -> u64 {
+    let close = t.closing_brace(brace)
+    if close == NONE { t.end(t.parent(brace)) } else { t.end(close) }
+}
+
+/// `KtBlockExpression.children` is empty: semicolons and plain comments are not children, a KDoc is.
+fn Tree.block_is_empty(t: Tree, brace: u64) -> bool {
+    let p = t.parent(brace)
+    let c = t.next(brace)
+    while c < t.next(p) && t.kind(c) != T_RBRACE {
+        if t.kind(c) != T_SEMI && (!t.is_comment(c) || !t.is_psi_comment(c)) { return false }
+        c = t.next(c)
+    }
+    true
+}
+
+/// `hasCommentInside` for the block opened at `brace`.
+fn Tree.block_has_comment(t: Tree, brace: u64) -> bool {
+    let end = t.block_end(brace)
+    let c = brace + 1
+    while c < t.n && t.start(c) < end {
+        if t.is_psi_comment(c) { return true }
+        c += 1
+    }
+    false
+}
+
+/// `hasCommentInside`: a comment anywhere below `node`.
+fn Tree.has_comment_inside(t: Tree, node: u64) -> bool {
+    for c in (node + 1)..t.next(node) { if t.is_psi_comment(c) { return true } }
+    false
+}
+
+/// Is there a node of kind `k` below `node`?
+fn Tree.has_descendant(t: Tree, node: u64, k: u16) -> bool {
+    for c in (node + 1)..t.next(node) { if t.kind(c) == k { return true } }
+    false
+}
+
+/// A comment that `KtTreeVisitorVoid.visitComment` sees: a KDoc is not one.
+fn Tree.is_psi_comment(t: Tree, i: u64) -> bool {
+    t.is_comment(i) && !(t.kind(i) == K_BLOCK_COMMENT && t.is_kdoc(i))
+}
+
+// ---- positions
+
+/// Byte where the element starts in PSI: a preceding KDoc belongs to the declaration.
+fn Tree.kdoc_node(t: Tree, i: u64) -> u64 {
+    let doc = t.prev_sibling_any(i)
+    if doc != NONE && t.kind(doc) == K_BLOCK_COMMENT && t.is_kdoc(doc) { doc } else { i }
+}
+
+/// The node detekt's `Entity.atName` points at: the name, else the element itself (with KDoc).
+fn Tree.name_spot(t: Tree, i: u64) -> u64 {
+    let name = t.name_node(i)
+    if name != NONE { name } else { t.kdoc_node(i) }
+}
+
+/// detekt's column of byte `at`: UTF-16 units from the line start, plus one.
+fn Tree.column(t: Tree, at: u64) -> u64 {
+    let units: u64 = 0
+    let i = at
+    while i > 0 && t.src[i - 1] != 10u8 {
+        let b = t.src[i - 1]
+        if b & 0xC0u8 != 0x80u8 { units += 1 }
+        if b >= 0xF0u8 { units += 1 }
+        i -= 1
+    }
+    // A byte order mark is not part of the first line.
+    if i == 0 && at >= 3 && t.src[0] == 239u8 && t.src[1] == 187u8 && t.src[2] == 191u8 { units -= 1 }
+    units + 1
+}
+
+fn Tree.text_is_ignoring_case(t: Tree, i: u64, s: str) -> bool {
+    let a = t.start(i)
+    if t.end(i) - a != s.len() { return false }
+    for k in 0..s.len() { if std.text.ascii_lower(t.src[a + k]) != std.text.ascii_lower(s.byte(k)) { return false } }
+    true
+}
+
+fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}

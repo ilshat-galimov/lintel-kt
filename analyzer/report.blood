@@ -1,0 +1,155 @@
+namespace bloodlint
+
+// The read-only state of a run, the state of one file, and the only way to add a finding.
+
+pub struct Run {
+    table: Vec<u16>,
+    conf: Conf,
+    rules: Vec<RuleInfo>,
+    re: Regexes,
+    style2: Style2Options,
+    style2_re: Style2Regexes,
+    /// Active after configuration and implemented.
+    active: Vec<bool>,
+    globs: Vec<regex.Matcher>,
+    /// Per rule, indexes into `globs`; set and rule level filters are separate entries.
+    filters: Vec<PathFilter>,
+    set_filters: Vec<PathFilter>,
+    ignore_annotated: Vec<Vec<regex.Matcher>>,
+    severities: Vec<str>,
+    /// Compute baseline ids.
+    want_ids: bool,
+    /// Ids to drop.
+    baseline: Set<str>,
+}
+
+pub struct PathFilter {
+    includes: Vec<u64>,
+    excludes: Vec<u64>,
+}
+
+pub struct File {
+    t: Tree,
+    path: str,
+    name: str,
+    /// Per rule: active, not excluded for this path and not suppressed for the whole file.
+    on: Vec<bool>,
+}
+
+pub struct Finding {
+    rule: u8,
+    line: u64,
+    column: u64,
+    message: str,
+    /// Baseline id, or "" when the run does not need ids.
+    id: str,
+}
+
+/// Where a finding is: `pos` gives line and column, `end` closes the element's text, `sig` builds
+/// the baseline signature and suppression starts at `elem`.
+@derive(Copy)
+pub struct Spot {
+    pos: u64,
+    end: u64,
+    sig: u64,
+    elem: u64,
+}
+
+fn PathFilter.ignores(filter: PathFilter, hits: Vec<bool>) -> bool {
+    let included = filter.includes.is_empty()
+    for g in filter.includes { if hits[g] { included = true } }
+    for g in filter.excludes { if hits[g] { return true } }
+    !included
+}
+
+/// Which rules run on the file at `path`, before file annotations.
+fn Run.enabled_for(run: Run, path: str) -> Vec<bool> {
+    let hits: Vec<bool> = Vec.with_capacity<bool>(run.globs.len())
+    for g in 0..run.globs.len() { hits.push(run.globs[g].matches(path)) }
+    let on: Vec<bool> = Vec.with_capacity<bool>(RULE_COUNT)
+    for r in 0..RULE_COUNT {
+        on.push(run.active[r] && !run.filters[r].ignores(hits) && !run.set_filters[r].ignores(hits))
+    }
+    on
+}
+
+fn make_file(run: Run, move t: Tree, path: str) -> File {
+    let on = run.enabled_for(path)
+    let ids = t.file_suppressions()
+    if !ids.is_empty() {
+        for r in 0..RULE_COUNT { if names_any(run.rules[r], ids) { on[r] = false } }
+    }
+    File { t, path: path.clone(), name: last_path_part(path), on }
+}
+
+fn File.enabled(f: File, r: u8) -> bool { f.on[r.to_u64()] }
+
+/// Adds a finding unless the rule is off for the file or the element is suppressed.
+fn report_spot(run: Run, f: File, mut out: Vec<Finding>, r: u8, spot: Spot, move message: str) {
+    report_from(run, f, mut out, r, spot, f.t.start(spot.pos), message)
+}
+
+/// `report_spot` for an element whose text starts at byte `from` instead of at `spot.pos`.
+fn report_from(run: Run, f: File, mut out: Vec<Finding>, r: u8, spot: Spot, from: u64, move message: str) {
+    let rule = r.to_u64()
+    if !f.on[rule] { return }
+    if f.t.suppressed(spot.elem, run.rules[rule]) { return }
+    if !run.ignore_annotated[rule].is_empty() && f.t.is_ignored_annotated(spot.elem, run.ignore_annotated[rule]) { return }
+    if !run.conf.common[rule].ignore_function.is_empty() &&
+        f.t.is_ignored_function(spot.elem, run.conf.common[rule].ignore_function) { return }
+    // detekt has no position (line -1) for anything in an empty file.
+    let empty = f.t.src.is_empty()
+    // The source file starts after leading blanks; detekt's file element does not.
+    let line = if empty { 0 } else if spot.pos == 0 { 1 } else { f.t.row(spot.pos) + 1 }
+    let column = if empty { 0 } else { f.t.column(f.t.start(spot.pos)) }
+    let id = ""
+    if run.want_ids {
+        // A property's text starts with its KDoc, wherever the finding points.
+        let first = if f.t.is_property(spot.sig) { f.t.property_start(spot.sig) } else { from }
+        let signature = f.t.signature(f.name, spot.sig, first, spot.end)
+        id = "${run.rules[rule].id}:$signature"
+        if run.baseline.contains_str(id) { return }
+    }
+    out.push(Finding { rule: r, line, column, message, id })
+}
+
+/// detekt's `Entity.from(element)`.
+fn report(run: Run, f: File, mut out: Vec<Finding>, r: u8, node: u64, move message: str) {
+    report_spot(run, f, mut out, r, Spot { pos: node, end: f.t.end(node), sig: node, elem: node }, message)
+}
+
+/// `Entity.from` for the block opened by the `{` token `brace`.
+fn report_block(run: Run, f: File, mut out: Vec<Finding>, r: u8, brace: u64, move message: str) {
+    report_spot(run, f, mut out, r, Spot { pos: brace, end: f.t.block_end(brace), sig: brace, elem: brace }, message)
+}
+
+/// `Entity.from` for a `call_expression`, which starts at the callee name in PSI.
+fn report_call(run: Run, f: File, mut out: Vec<Finding>, r: u8, call: u64, move message: str) {
+    let spot = Spot { pos: f.t.call_start(call), end: f.t.end(call), sig: call, elem: call }
+    report_spot(run, f, mut out, r, spot, message)
+}
+
+/// `Entity.atName(declaration)`.
+fn report_decl(run: Run, f: File, mut out: Vec<Finding>, r: u8, decl: u64, move message: str) {
+    let spot = Spot { pos: f.t.name_spot(decl), end: f.t.end(decl), sig: decl, elem: decl }
+    report_spot(run, f, mut out, r, spot, message)
+}
+
+/// `Entity.atPackageOrFirstDecl(file)`.
+fn report_file(run: Run, f: File, mut out: Vec<Finding>, r: u8, move message: str) {
+    let t = f.t
+    let at = t.child(0, K_PACKAGE)
+    let c: u64 = 1
+    while at == NONE && c < t.n {
+        if !t.is_comment(c) && t.kind(c) != K_FILE_ANNOTATION { at = c }
+        c = t.next(c)
+    }
+    if at == NONE { at = 0 }
+    report_spot(run, f, mut out, r, Spot { pos: at, end: t.end(at), sig: 0, elem: at }, message)
+}
+
+fn last_path_part(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47u8 { from = i + 1 } }
+    path[from..path.len()].clone()
+}

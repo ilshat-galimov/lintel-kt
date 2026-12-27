@@ -1,0 +1,335 @@
+namespace bloodlint
+
+// Rules of the naming sets. List every ported rule in `naming_implemented`.
+
+fn naming_implemented(mut out: Vec<u8>) {
+    out.push(R_CLASS_NAMING)
+    out.push(R_CONSTRUCTOR_PARAMETER_NAMING)
+    out.push(R_ENUM_NAMING)
+    out.push(R_FUNCTION_NAMING)
+    out.push(R_FUNCTION_PARAMETER_NAMING)
+    out.push(R_INVALID_PACKAGE_DECLARATION)
+    out.push(R_MATCHING_DECLARATION_NAME)
+    out.push(R_MEMBER_NAME_EQUALS_CLASS_NAME)
+    out.push(R_OBJECT_PROPERTY_NAMING)
+    out.push(R_PACKAGE_NAMING)
+    out.push(R_TOP_LEVEL_PROPERTY_NAMING)
+    out.push(R_VARIABLE_NAMING)
+}
+
+fn naming_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    let t = f.t
+    matching_declaration_name(run, f, mut out)
+    // Rules whose visitor does not call `super` skip what is nested in what they visited.
+    let class_end: u64 = 0
+    let entry_end: u64 = 0
+    let variable_end: u64 = 0
+    let object_property_end: u64 = 0
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if is_classlike(k) {
+            if i >= class_end {
+                class_end = t.next(i)
+                class_naming(run, f, mut out, i)
+            }
+            member_name_equals_class_name(run, f, mut out, i)
+            if k == K_ENUM_ENTRY && i >= entry_end {
+                entry_end = t.next(i)
+                enum_naming(run, f, mut out, i)
+            }
+        } else if k == K_FUN {
+            function_naming(run, f, mut out, i)
+        } else if k == K_CLASS_PARAM {
+            constructor_property_naming(run, f, mut out, i)
+        } else if k == K_PARAM {
+            parameter_naming(run, f, mut out, i)
+        } else if k == K_PACKAGE {
+            package_naming(run, f, mut out, i)
+            invalid_package_declaration(run, f, mut out, i)
+        } else if t.is_property(i) {
+            top_level_property_naming(run, f, mut out, i)
+            if i >= variable_end {
+                variable_end = t.next(t.property_tail(i))
+                variable_naming(run, f, mut out, i)
+            }
+            if i >= object_property_end {
+                object_property_end = t.next(t.property_tail(i))
+                object_property_naming(run, f, mut out, i)
+            }
+        }
+    }
+}
+
+/// `Entity.atName` of a property, whose text includes its accessors.
+fn report_property(run: Run, f: File, mut out: Vec<Finding>, r: u8, decl: u64, move message: str) {
+    let t = f.t
+    let spot = Spot { pos: t.name_spot(decl), end: t.end(t.property_tail(decl)), sig: decl, elem: decl }
+    report_spot(run, f, mut out, r, spot, message)
+}
+
+fn class_naming(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    if !f.enabled(R_CLASS_NAMING) { return }
+    let t = f.t
+    if t.name_node(node) == NONE { return }
+    if run.re.class_naming_class_pattern.matches(t.name(node)) { return }
+    report_decl(run, f, mut out, R_CLASS_NAMING, node,
+        "Class and Object names should match the pattern: ${run.conf.class_naming_class_pattern}")
+}
+
+fn enum_naming(run: Run, f: File, mut out: Vec<Finding>, entry: u64) {
+    if !f.enabled(R_ENUM_NAMING) { return }
+    if run.re.enum_naming_enum_entry_pattern.matches(f.t.identifier_name(entry)) { return }
+    report_decl(run, f, mut out, R_ENUM_NAMING, entry,
+        "Enum entry names should match the pattern: ${run.conf.enum_naming_enum_entry_pattern}")
+}
+
+/// The name of the written return type when it is a plain user type, else "".
+fn Tree.return_type_name(t: Tree, function: u64) -> str {
+    let params = t.child(function, K_PARAMS)
+    if params == NONE { return "" }
+    let ty = t.sibling(params)
+    if ty == NONE || t.kind(ty) != T_COLON { return "" }
+    ty = t.sibling(ty)
+    if ty != NONE && t.kind(ty) == K_TYPE_MODIFIERS { ty = t.sibling(ty) }
+    if ty == NONE || t.kind(ty) != K_USER_TYPE { "" } else { t.referenced_name(ty) }
+}
+
+fn function_naming(run: Run, f: File, mut out: Vec<Finding>, function: u64) {
+    if !f.enabled(R_FUNCTION_NAMING) { return }
+    let t = f.t
+    if t.is_override(function) || t.name_node(function) == NONE { return }
+    if t.class_matches(t.containing_class_or_object(function), run.re.function_naming_exclude_class_pattern) { return }
+    let name = t.identifier_name(function)
+    if run.re.function_naming_function_pattern.matches(name) || name == t.return_type_name(function) { return }
+    report_decl(run, f, mut out, R_FUNCTION_NAMING, function,
+        "Function names should match the pattern: ${run.conf.function_naming_function_pattern}")
+}
+
+fn constructor_property_naming(run: Run, f: File, mut out: Vec<Finding>, param: u64) {
+    let t = f.t
+    if !f.enabled(R_CONSTRUCTOR_PARAMETER_NAMING) || t.in_parameter_default(param) { return }
+    if t.is_override(param) { return }
+    if t.class_matches(t.containing_class_or_object(param), run.re.constructor_parameter_naming_exclude_class_pattern) { return }
+    if t.is_private(param) {
+        if run.re.constructor_parameter_naming_private_parameter_pattern.matches(t.name(param)) { return }
+        report(run, f, mut out, R_CONSTRUCTOR_PARAMETER_NAMING, param,
+            "Constructor private parameter names should match the pattern: ${run.conf.constructor_parameter_naming_private_parameter_pattern}")
+    } else {
+        if run.re.constructor_parameter_naming_parameter_pattern.matches(t.name(param)) { return }
+        report(run, f, mut out, R_CONSTRUCTOR_PARAMETER_NAMING, param,
+            "Constructor parameter names should match the pattern: ${run.conf.constructor_parameter_naming_parameter_pattern}")
+    }
+}
+
+/// A `parameter` belongs to a function or to a secondary constructor.
+fn parameter_naming(run: Run, f: File, mut out: Vec<Finding>, param: u64) {
+    let t = f.t
+    let list = t.parent(param)
+    if t.kind(list) != K_PARAMS || t.in_parameter_default(param) { return }
+    let owner = t.parent(list)
+    if t.kind(owner) == K_SECONDARY_CTOR {
+        // The parameter list of a secondary constructor has no containing class in PSI.
+        if !f.enabled(R_CONSTRUCTOR_PARAMETER_NAMING) { return }
+        if run.re.constructor_parameter_naming_parameter_pattern.matches(t.name(param)) { return }
+        report_spot(run, f, mut out, R_CONSTRUCTOR_PARAMETER_NAMING, t.parameter_spot(param),
+            "Constructor parameter names should match the pattern: ${run.conf.constructor_parameter_naming_parameter_pattern}")
+    } else if is_function(t.kind(owner)) {
+        if !f.enabled(R_FUNCTION_PARAMETER_NAMING) || t.is_override(owner) { return }
+        if t.class_matches(t.containing_class(param), run.re.function_parameter_naming_exclude_class_pattern) { return }
+        if run.re.function_parameter_naming_parameter_pattern.matches(t.identifier_name(param)) { return }
+        report_spot(run, f, mut out, R_FUNCTION_PARAMETER_NAMING, t.parameter_spot(param),
+            "Function parameter names should match the pattern: ${run.conf.function_parameter_naming_parameter_pattern}")
+    }
+}
+
+fn package_naming(run: Run, f: File, mut out: Vec<Finding>, directive: u64) {
+    if !f.enabled(R_PACKAGE_NAMING) { return }
+    let name = f.t.package_without_backticks()
+    if name.is_empty() || run.re.package_naming_package_pattern.matches(name) { return }
+    report(run, f, mut out, R_PACKAGE_NAMING, directive,
+        "Package name should match the pattern: ${run.conf.package_naming_package_pattern}")
+}
+
+/// The directory of `path`, its names joined with `|`.
+fn parent_segments(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47u8 { end = i } }
+    let from: u64 = if path.starts_with("/") { 1 } else { 0 }
+    if end <= from { return "" }
+    std.text.replace(path[from..end].clone(), "/", "|")
+}
+
+fn invalid_package_declaration(run: Run, f: File, mut out: Vec<Finding>, directive: u64) {
+    if !f.enabled(R_INVALID_PACKAGE_DECLARATION) { return }
+    let name = f.t.package_without_backticks()
+    if name.is_empty() { return }
+    let root = run.conf.invalid_package_declaration_root_package.clone()
+    let under_root = root.is_empty() || name == root || name.starts_with("$root.")
+    if run.conf.invalid_package_declaration_require_root_in_declaration && !under_root {
+        report(run, f, mut out, R_INVALID_PACKAGE_DECLARATION, directive, "The package declaration is missing the root package")
+        return
+    }
+    let expected = name.clone()
+    if !root.is_empty() && under_root {
+        expected = if name == root { "" } else { name[root.len() + 1..name.len()].clone() }
+    }
+    if expected.is_empty() { return }
+    let segments = std.text.replace(expected, ".", "|")
+    if parent_segments(f.path).ends_with("|$segments") { return }
+    report(run, f, mut out, R_INVALID_PACKAGE_DECLARATION, directive,
+        "The package declaration does not match the actual file location.")
+}
+
+fn matching_declaration_name(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_MATCHING_DECLARATION_NAME) { return }
+    let t = f.t
+    let first = NONE
+    let found = NONE
+    let count: u64 = 0
+    let aliases: Vec<str> = Vec.new<str>()
+    let c: u64 = 1
+    while c < t.n {
+        let k = t.kind(c)
+        if k == K_CLASS || k == K_OBJECT || k == K_FUN || k == K_PROPERTY || k == K_TYPE_ALIAS {
+            if first == NONE { first = c }
+            if (k == K_CLASS || k == K_OBJECT) && !t.is_private(c) {
+                found = c
+                count += 1
+            }
+            if k == K_TYPE_ALIAS { aliases.push(t.name(c)) }
+        }
+        c = t.next(c)
+    }
+    if count != 1 || run.conf.matching_declaration_name_must_be_first && found != first { return }
+    let file_name = name_without_suffix(f.name)
+    let declared = t.name(found)
+    if declared == file_name { return }
+    for alias in aliases { if alias == file_name { return } }
+    let spot = Spot { pos: t.name_spot(found), end: t.end(found), sig: found, elem: 0 }
+    report_spot(run, f, mut out, R_MATCHING_DECLARATION_NAME, spot,
+        "The file name '$file_name' does not match the name of the single top-level declaration '$declared'.")
+}
+
+/// The functions and properties of the class body of `owner` that are named `name`, any case.
+fn Tree.members_named(t: Tree, owner: u64, name: str, skip_override: bool, mut out: Vec<u64>) {
+    let body = t.class_body(owner)
+    if body == NONE || name.is_empty() { return }
+    // Functions come before properties.
+    for pass in 0u64..2u64 {
+        let c = body + 1
+        while c < t.next(body) {
+            let wanted = if pass == 0 { t.kind(c) == K_FUN } else { t.is_property(c) }
+            if wanted && !(skip_override && t.is_override(c)) && std.text.eq_ignore_ascii_case(t.name(c), name) { out.push(c) }
+            c = t.next(c)
+        }
+    }
+}
+
+/// Without type resolution, a function with an expression body or without body is a factory.
+fn Tree.is_factory_method(t: Tree, function: u64, class_name: str) -> bool {
+    let params = t.child(function, K_PARAMS)
+    if params != NONE {
+        let ty = t.sibling(params)
+        if ty != NONE && t.kind(ty) == T_COLON {
+            ty = t.sibling(ty)
+            if ty != NONE && t.kind(ty) == K_TYPE_MODIFIERS { ty = t.sibling(ty) }
+            if ty == NONE { return false }
+            let written = if t.kind(ty) == K_USER_TYPE { t.referenced_name(ty) } else { t.text(ty) }
+            return written == class_name
+        }
+    }
+    !t.is_block_body(t.body_of(function))
+}
+
+fn member_name_equals_class_name(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    if !f.enabled(R_MEMBER_NAME_EQUALS_CLASS_NAME) { return }
+    let t = f.t
+    let k = t.kind(node)
+    let skip = run.conf.member_name_equals_class_name_ignore_overridden
+    let found: Vec<u64> = Vec.new<u64>()
+    let message = "A member is named after the class. This might result in confusion. Either rename the member or change it to a constructor."
+    if is_class_node(k) {
+        if t.is_interface(node) { return }
+        let name = t.name(node)
+        t.members_named(node, name, skip, mut found)
+        let body = t.class_body(node)
+        if body != NONE {
+            let c = body + 1
+            while c < t.next(body) {
+                if t.kind(c) == K_COMPANION {
+                    let members: Vec<u64> = Vec.new<u64>()
+                    t.members_named(c, name, skip, mut members)
+                    for m in members { if t.kind(m) != K_FUN || !t.is_factory_method(m, name) { found.push(m) } }
+                }
+                c = t.next(c)
+            }
+        }
+    } else if k == K_OBJECT {
+        message = "A member is named after the object. This might result in confusion. Please rename the member."
+        t.members_named(node, t.name(node), skip, mut found)
+    } else {
+        return
+    }
+    for member in found {
+        let tail = if t.kind(member) == K_FUN { member } else { t.property_tail(member) }
+        report_spot(run, f, mut out, R_MEMBER_NAME_EQUALS_CLASS_NAME,
+            Spot { pos: t.comment_start(member), end: t.end(tail), sig: member, elem: member }, message.clone())
+    }
+}
+
+fn top_level_property_naming(run: Run, f: File, mut out: Vec<Finding>, property: u64) {
+    let t = f.t
+    if !f.enabled(R_TOP_LEVEL_PROPERTY_NAMING) || !t.is_top_level(property) { return }
+    let name = t.identifier_name(property)
+    if t.has_modifier(property, "const") {
+        if run.re.top_level_property_naming_constant_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_TOP_LEVEL_PROPERTY_NAMING, property,
+            "Top level constant names should match the pattern: ${run.conf.top_level_property_naming_constant_pattern}")
+    } else if t.is_private(property) {
+        if run.re.top_level_property_naming_private_property_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_TOP_LEVEL_PROPERTY_NAMING, property,
+            "Private top level property names should match the pattern: ${run.conf.top_level_property_naming_private_property_pattern}")
+    } else {
+        if run.re.top_level_property_naming_property_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_TOP_LEVEL_PROPERTY_NAMING, property,
+            "Top level property names should match the pattern: ${run.conf.top_level_property_naming_property_pattern}")
+    }
+}
+
+fn object_property_naming(run: Run, f: File, mut out: Vec<Finding>, property: u64) {
+    let t = f.t
+    if !f.enabled(R_OBJECT_PROPERTY_NAMING) || !t.is_member(property) { return }
+    if !is_object_kind(t.kind(t.parent(t.parent(property)))) { return }
+    let name = t.identifier_name(property)
+    if t.has_modifier(property, "const") {
+        if run.re.object_property_naming_constant_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_OBJECT_PROPERTY_NAMING, property,
+            "Object constant names should match the pattern: ${run.conf.object_property_naming_constant_pattern}")
+    } else if t.is_private(property) {
+        if run.re.object_property_naming_private_property_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_OBJECT_PROPERTY_NAMING, property,
+            "Private object property names should match the pattern: ${run.conf.object_property_naming_private_property_pattern}")
+    } else {
+        if run.re.object_property_naming_property_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_OBJECT_PROPERTY_NAMING, property,
+            "Object property names should match the pattern: ${run.conf.object_property_naming_property_pattern}")
+    }
+}
+
+fn variable_naming(run: Run, f: File, mut out: Vec<Finding>, property: u64) {
+    let t = f.t
+    if !f.enabled(R_VARIABLE_NAMING) || t.is_top_level(property) { return }
+    if t.ancestor(property, is_object_kind) != NONE { return }
+    let name = t.identifier_name(property)
+    if name == "_" || t.is_override(property) || t.name_node(property) == NONE { return }
+    if t.class_matches(t.containing_class_or_object(property), run.re.variable_naming_exclude_class_pattern) { return }
+    if t.is_private(property) {
+        if run.re.variable_naming_private_variable_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_VARIABLE_NAMING, property,
+            "Private variable names should match the pattern: ${run.conf.variable_naming_private_variable_pattern}")
+    } else {
+        if run.re.variable_naming_variable_pattern.matches(name) { return }
+        report_property(run, f, mut out, R_VARIABLE_NAMING, property,
+            "Variable names should match the pattern: ${run.conf.variable_naming_variable_pattern}")
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "bloodlint"
+    entry: "bloodlint.main"
+    ffi: Ffi {
+        symbols: ["ktp_*"]
+        common: Link { ld_flags: ["-Lnative/lib"], libs: ["ktparse"] }
+    }
+    deps: [Dep { name: "regex", source: .Blood }]
+}

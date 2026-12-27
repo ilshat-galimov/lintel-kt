@@ -1,0 +1,36 @@
+namespace bloodlint
+
+// Shared test helpers. `lines(src, rule)` is "3;5;" for findings of `rule` on lines 3 and 5.
+
+fn run_with(yaml: str, want_ids: bool, move baseline: Set<str>) -> Run needs { Ktp } {
+    let settings = default_settings()
+    settings.apply("t.yml", yaml) catch { ConfigError { message } => { assert message == "" } }
+    make_run(move settings, kind_table(), want_ids, move baseline) catch {
+        ConfigError { message } => {
+            assert message == ""
+            run_with("", false, Set.new<str>())
+        },
+    }
+}
+
+fn findings_in(run: Run, src: str, path: str) -> Vec<Finding> needs { Ktp } {
+    let result = analyze(run, std.bytes.of_str(src), path)
+    result.findings.clone()
+}
+
+fn lines_at(yaml: str, src: str, path: str, rule: u8) -> str needs { Ktp } {
+    let run = run_with(yaml, false, Set.new<str>())
+    let out = ""
+    for f in findings_in(run, src, path) { if f.rule == rule { out.push("${f.line};") } }
+    out
+}
+
+fn lines_with(yaml: str, src: str, rule: u8) -> str needs { Ktp } { lines_at(yaml, src, "/p/src/main/A.kt", rule) }
+
+fn lines(src: str, rule: u8) -> str needs { Ktp } { lines_with("", src, rule) }
+
+fn repeated(line: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n { out.push(line) }
+    out
+}

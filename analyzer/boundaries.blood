@@ -1,0 +1,209 @@
+namespace bloodlint
+
+// `blood-lint boundaries`: which module may use what. Files are read and checked in parallel,
+// the index is merged in between.
+
+const BD_USAGE: str = "usage: blood-lint boundaries --rules FILE --modules FILE [--root DIR] [--baseline FILE] [--print-baseline] [--report xml:FILE] [--edges FILE] [--jobs 1] FILELIST|DIR..."
+
+struct BdArgs {
+    rules: str,
+    modules: str,
+    root: str,
+    baseline: str,
+    print_baseline: bool,
+    report: str,
+    edges: str,
+    serial: bool,
+    inputs: Vec<str>,
+}
+
+/// `args[0]` is the `boundaries` word.
+fn bd_args(args: Vec<str>) -> Option<BdArgs> {
+    let out = BdArgs { rules: "", modules: "", root: "", baseline: "", print_baseline: false, report: "", edges: "", serial: false, inputs: Vec.new<str>() }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--print-baseline" { out.print_baseline = true }
+        else if !arg.starts_with("--") { out.inputs.push(arg) }
+        else {
+            if i >= args.len() { return .None }
+            let value = args[i].clone()
+            i += 1
+            if arg == "--rules" { out.rules = value }
+            else if arg == "--modules" { out.modules = value }
+            else if arg == "--root" { out.root = value }
+            else if arg == "--baseline" { out.baseline = value }
+            else if arg == "--report" {
+                if !value.starts_with("xml:") { return .None }
+                out.report = value[4u64..value.len()].clone()
+            }
+            else if arg == "--edges" { out.edges = value }
+            else if arg == "--jobs" { out.serial = value == "1" }
+            else { return .None }
+        }
+    }
+    if out.inputs.is_empty() || out.rules.is_empty() || out.modules.is_empty() { return .None }
+    .Some(out)
+}
+
+fn bd_walk(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => if entry.name != ".git" { bd_walk(path, mut out)? },
+            .File => if path.ends_with(".kt") || path.ends_with(".java") { out.push(move path) },
+            _ => {},
+        }
+    }
+}
+
+/// The sorted, distinct source paths of the inputs.
+fn bd_collect(inputs: Vec<str>, cwd: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all: Vec<str> = Vec.new<str>()
+    for input in inputs {
+        let path = absolute(input, cwd)
+        if path.ends_with(".txt") {
+            for line in std.sys.Fs.read_text(path)?.split("\n") {
+                let file = line.trim()
+                if !file.is_empty() { all.push(absolute(file, cwd)) }
+            }
+        } else if std.sys.Fs.stat(path)?.kind == .Dir {
+            bd_walk(path, mut all)?
+        } else {
+            all.push(move path)
+        }
+    }
+    all.sort()
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..all.len() { if i == 0 || all[i] != all[i - 1] { out.push(all[i].clone()) } }
+    out
+}
+
+struct BdSlot { index: u64, file: Option<BdFile> }
+
+fn bd_relative(path: str, root: str) -> str {
+    let base = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if path.starts_with(base) { path[base.len()..path.len()].clone() } else { path.clone() }
+}
+
+fn bd_read_some(paths: Vec<str>, ids: Vec<u64>, root: str, next: std.sync.Atomic<u64>) -> Vec<BdSlot> needs { std.sys.Fs } {
+    let out: Vec<BdSlot> = Vec.new<BdSlot>()
+    while true {
+        let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= paths.len() { break }
+        let file: Option<BdFile> = .None
+        try {
+            let bytes = std.sys.Fs.read(paths[i])?
+            file = .Some(bd_parse(paths[i], bd_relative(paths[i], root), ids[i], std.text.from_utf8_lossy(bytes.view_of())))
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+        out.push(BdSlot { index: i, file: move file })
+    }
+    out
+}
+
+/// Parses `paths`, in their order. Fails on the first unreadable one.
+fn bd_read_all(paths: Vec<str>, ids: Vec<u64>, root: str, serial: bool) -> Vec<BdFile> needs { std.sys.Fs, std.tasks.Tasks } fails { ConfigError } {
+    let next = std.sync.Atomic.new(0u64)
+    let slots: Vec<BdSlot> = Vec.new<BdSlot>()
+    if serial {
+        slots = bd_read_some(paths, ids, root, next)
+    } else {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Vec<BdSlot>, std.tasks.NoError>>()
+            for _w in 0..std.tasks.Tasks.width() { tasks.push_linear(fork { bd_read_some(paths, ids, root, next) }) }
+            tasks.drain_with { move task => for slot in move std.tasks.Task.join_ok(move task) { slots.push(slot) } }
+        }
+        slots.sort_by { (a: BdSlot, b: BdSlot) -> std.Ordering => a.index.cmp(b.index) }
+    }
+    let out: Vec<BdFile> = Vec.new<BdFile>()
+    for i in 0..slots.len() {
+        match std.mem.take(mut slots[i].file) {
+            .Some(file) => out.push(move file),
+            .None => fail ConfigError { message: "cannot read ${paths[i]}" },
+        }
+    }
+    out
+}
+
+struct BdChecked { index: u64, out: BdOut }
+
+fn bd_check_some(files: Vec<BdFile>, index: BdIndex, modules: BdModules, rules: BdRules, next: std.sync.Atomic<u64>) -> Vec<BdChecked> {
+    let out: Vec<BdChecked> = Vec.new<BdChecked>()
+    while true {
+        let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= files.len() { break }
+        out.push(BdChecked { index: i, out: bd_check(files[i], index, modules, rules) })
+    }
+    out
+}
+
+fn bd_check_all(files: Vec<BdFile>, index: BdIndex, modules: BdModules, rules: BdRules, serial: bool) -> Vec<BdOut> needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let checked: Vec<BdChecked> = Vec.new<BdChecked>()
+    if serial {
+        checked = bd_check_some(files, index, modules, rules, next)
+    } else {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Vec<BdChecked>, std.tasks.NoError>>()
+            for _w in 0..std.tasks.Tasks.width() { tasks.push_linear(fork { bd_check_some(files, index, modules, rules, next) }) }
+            tasks.drain_with { move task => for c in move std.tasks.Task.join_ok(move task) { checked.push(c) } }
+        }
+        checked.sort_by { (a: BdChecked, b: BdChecked) -> std.Ordering => a.index.cmp(b.index) }
+    }
+    let out: Vec<BdOut> = Vec.new<BdOut>()
+    for c in move checked { out.push(c.out) }
+    out
+}
+
+fn bd_read_text(path: str, cwd: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    std.sys.Fs.read_text(absolute(path, cwd)) catch { _ => fail ConfigError { message: "cannot read $path" } }
+}
+
+fn bd_lint(args: BdArgs, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, ConfigError } {
+    let root = bd_absolute(if args.root.is_empty() { cwd.clone() } else { args.root.clone() }, cwd)
+    let modules = bd_modules(bd_read_text(args.modules, cwd)?, root)?
+    let rules = bd_rules(bd_read_text(args.rules, cwd)?, modules)?
+    let baseline = if args.baseline.is_empty() { "" } else { bd_read_text(args.baseline, cwd)? }
+    let paths: Vec<str> = Vec.new<str>()
+    let ids: Vec<u64> = Vec.new<u64>()
+    for path in bd_collect(args.inputs, cwd)? {
+        if modules.of(path) is .Some(id) {
+            paths.push(path.clone())
+            ids.push(id)
+        }
+    }
+    let files = bd_read_all(paths, ids, root, args.serial)?
+    let index = bd_index(files)
+    let outs = bd_check_all(files, index, modules, rules, args.serial)
+    let report = bd_report(files, outs, modules, rules, index, baseline)
+    if !args.report.is_empty() { std.sys.Fs.write(absolute(args.report, cwd), report.xml.view_of().to_vec())? }
+    if !args.edges.is_empty() { std.sys.Fs.write(absolute(args.edges, cwd), report.edges.view_of().to_vec())? }
+    std.sys.Stdio.write_out(if args.print_baseline { report.baseline.view_of() } else { report.tsv.view_of() })?
+    for entry in report.stale { std.sys.Stdio.eprintln("blood-lint: warning: stale baseline entry: $entry") }
+    std.sys.Stdio.eprintln("blood-lint: ${report.summary}")
+    if report.found { 1u8 } else { 0u8 }
+}
+
+fn bd_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(parsed) = bd_args(args) else {
+        std.sys.Stdio.eprintln(BD_USAGE)
+        return 2u8
+    }
+    let cwd = std.sys.Env.var("PWD") ?? "/"
+    try {
+        bd_lint(parsed, cwd)?
+    } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("blood-lint: $message")
+            2u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("blood-lint: cannot read input or write output")
+            2u8
+        },
+    }
+}

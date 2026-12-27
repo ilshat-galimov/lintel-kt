@@ -1,0 +1,125 @@
+namespace bloodlint
+
+// ReturnCount, ThrowsCount and MaxLineLength (max_line.blood).
+
+fn ported_style_implemented(mut out: Vec<u8>) {
+    out.push(R_MAX_LINE_LENGTH)
+    out.push(R_RETURN_COUNT)
+    out.push(R_THROWS_COUNT)
+}
+
+fn ported_style_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    jump_counts(run, f, mut out)
+    max_line_length(run, f, mut out)
+}
+
+/// Is `jump` a guard: the last statement of an `if` without `else`, or the right side of `?:`?
+/// `statement` is a top level statement and `jump` its first jump of the counted sort.
+fn Tree.is_guard(t: Tree, statement: u64, jump: u64) -> bool {
+    if t.kind(statement) == K_IF && t.child(statement, T_ELSE) == NONE {
+        let body = t.child(statement, K_CONTROL_STRUCTURE_BODY)
+        if body != NONE {
+            let last = body + 1
+            if t.block_of(body) != NONE {
+                let statements = t.child(body, K_STATEMENTS)
+                if statements == NONE { return false }
+                let c = statements + 1
+                while c < t.next(statements) {
+                    if !t.is_comment(c) && t.kind(c) != T_SEMI { last = c }
+                    c = t.next(c)
+                }
+            }
+            if last == jump { return true }
+        }
+    }
+    for i in statement..t.next(statement) {
+        if t.kind(i) == T_ELVIS && t.sibling(i) == jump { return true }
+    }
+    false
+}
+
+/// A top level statement that `excludeGuardClauses` skips while no other statement came before.
+fn Tree.is_leading_guard(t: Tree, statement: u64, token: u16) -> bool {
+    // `super.x()` statements are skipped too.
+    let first = statement
+    if t.kind(first) == K_CALL { first = first + 1 }
+    if t.kind(first) == K_NAVIGATION && t.kind(first + 1) == K_SUPER_EXPRESSION { return true }
+    for i in statement..t.next(statement) {
+        if t.kind(i) == token || token == T_RETURN && t.kind(i) == T_RETURN_AT {
+            return t.is_guard(statement, t.parent(i))
+        }
+    }
+    false
+}
+
+/// Jumps of sort `token` below the statements of a block body whose nearest function is the
+/// body's own, under the exclusions of the two rules.
+fn Tree.count_jumps(t: Tree, conf: Conf, body: u64, token: u16) -> u64 {
+    let statements = t.child(body, K_STATEMENTS)
+    if statements == NONE { return 0 }
+    let returns = token == T_RETURN
+    let guards = if returns { conf.return_count_exclude_guard_clauses } else { conf.throws_count_exclude_guard_clauses }
+    let count: u64 = 0
+    let lambda_end: u64 = 0
+    let leading = true
+    let statement = statements + 1
+    while statement < t.next(statements) {
+        if t.is_comment(statement) || guards && leading && t.is_leading_guard(statement, token) {
+            statement = t.next(statement)
+            continue
+        }
+        leading = false
+        let i = statement
+        while i < t.next(statement) {
+            let k = t.kind(i)
+            if is_function(k) {
+                i = t.next(i)
+                continue
+            }
+            if k == K_LAMBDA && i >= lambda_end { lambda_end = t.next(i) }
+            if !returns {
+                if k == token { count += 1 }
+            } else if k == T_RETURN || k == T_RETURN_AT {
+                let labelled = k == T_RETURN_AT
+                let excluded = labelled && (conf.return_count_exclude_labeled ||
+                    conf.return_count_exclude_return_from_lambda && i < lambda_end)
+                if !excluded { count += 1 }
+            }
+            i += 1
+        }
+        statement = t.next(statement)
+    }
+    count
+}
+
+fn any_matches_name(patterns: Vec<regex.Matcher>, name: str) -> bool {
+    !name.is_empty() && any_matches(patterns, name)
+}
+
+fn jump_counts(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_RETURN_COUNT) && !f.enabled(R_THROWS_COUNT) { return }
+    let t = f.t
+    let max_returns = run.conf.return_count_max
+    let max_throws = run.conf.throws_count_max
+    for i in 0..t.n {
+        if !is_function(t.kind(i)) { continue }
+        let body = t.child(i, K_FUN_BODY)
+        if !t.is_block_body(body) { continue }
+        if f.enabled(R_RETURN_COUNT) {
+            let returns = t.count_jumps(run.conf, body, T_RETURN)
+            if returns > max_returns && !any_matches_name(run.re.return_count_excluded_functions, t.name(i)) {
+                let name = t.name(i)
+                if name.is_empty() { name = "null" }
+                report_decl(run, f, mut out, R_RETURN_COUNT, i,
+                    "Function $name has $returns return statements which exceeds the limit of $max_returns.")
+            }
+        }
+        if f.enabled(R_THROWS_COUNT) && !t.is_override(i) {
+            let throws = t.count_jumps(run.conf, body, T_THROW)
+            if throws > max_throws {
+                report_decl(run, f, mut out, R_THROWS_COUNT, i,
+                    "Too many throw statements in the function ${t.function_name(i)}. The maximum number of allowed throw statements is $max_throws.")
+            }
+        }
+    }
+}

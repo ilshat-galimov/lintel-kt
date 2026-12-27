@@ -1,0 +1,32 @@
+namespace bloodlint
+
+test "ThrowsCount" {
+    provide { Ktp } {
+        let three = "    throw A()\n    throw B()\n    throw C()\n}\n"
+        assert lines("fun f() {\n$three", R_THROWS_COUNT) == "1;"
+        assert lines("override fun f() {\n$three", R_THROWS_COUNT) == ""
+        assert lines("fun f() {\n    throw A()\n    throw B()\n    fun g() { throw C() }\n}\n", R_THROWS_COUNT) == ""
+        assert lines_with("style:\n  ThrowsCount:\n    excludeGuardClauses: true\n", "fun f() {\n    if (a) throw A()\n    b ?: throw B()\n    throw C()\n}\n", R_THROWS_COUNT) == ""
+    }
+}
+
+test "ReturnCount" {
+    provide { Ktp } {
+        let three = "    if (a) return\n    if (b) return\n    return\n}\n"
+        assert lines("fun f() {\n$three", R_RETURN_COUNT) == "1;"
+        assert lines("fun equals() {\n$three", R_RETURN_COUNT) == ""
+        assert lines("fun f() {\n    x.forEach { return@forEach }\n    y.map { return@map }\n    return\n}\n", R_RETURN_COUNT) == ""
+        assert lines_with("style:\n  ReturnCount:\n    excludeGuardClauses: true\n", "fun f() {\n$three", R_RETURN_COUNT) == ""
+        assert lines_with("style:\n  ReturnCount:\n    max: 3\n", "fun f() {\n$three", R_RETURN_COUNT) == ""
+    }
+}
+
+test "MaxLineLength" {
+    provide { Ktp } {
+        let long = repeated("a", 130)
+        assert lines("val x = \"$long\"\n", R_MAX_LINE_LENGTH) == "1;"
+        assert lines("import $long\n// see http://$long\n// [t](http://x/$long)\n// [$long]\nval s = \"\"\"\n$long\n\"\"\"\n", R_MAX_LINE_LENGTH) == ""
+        assert lines("@Suppress(\"MaxLineLength\")\nval x = \"$long\"\n", R_MAX_LINE_LENGTH) == ""
+        assert lines_with("style:\n  MaxLineLength:\n    maxLineLength: 200\n", "val x = \"$long\"\n", R_MAX_LINE_LENGTH) == ""
+    }
+}

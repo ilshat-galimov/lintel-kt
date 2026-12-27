@@ -1,0 +1,11 @@
+--- a/grammar.js
++++ b/grammar.js
+@@ -468,7 +468,7 @@
+     // Classes
+     // ==========
+ 
+-    class_declaration: $ => prec.dynamic(1, prec.right(choice(
++    class_declaration: $ => prec.dynamic(50, prec.right(choice(
+       seq(
+         optional($.modifiers),
+         choice("class", seq(optional("fun"), "interface")),

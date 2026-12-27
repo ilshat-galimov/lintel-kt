@@ -1,0 +1,126 @@
+namespace bloodlint
+
+// detekt-core's `ignoreAnnotated` and `ignoreFunction` suppressors, without type resolution.
+
+/// Fully qualified candidates for an annotation written as `name`.
+fn Tree.qualified_names(t: Tree, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let package = t.package_name()
+    let head = name.clone()
+    let tail = ""
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == 46u8 { dot = i
+        break } }
+    if dot < name.len() {
+        head = name[0u64..dot].clone()
+        tail = name[dot..name.len()].clone()
+    }
+    let stars: Vec<str> = Vec.new<str>()
+    let list = t.child(0, K_IMPORT_LIST)
+    let c = if list == NONE { 0 } else { list + 1 }
+    while list != NONE && c < t.next(list) {
+        if t.kind(c) == K_IMPORT_HEADER {
+            let id = t.child(c, K_IDENTIFIER)
+            if id != NONE {
+                let full = t.text(id)
+                if t.child(c, K_WILDCARD_IMPORT) != NONE || t.child(c, T_STAR) != NONE {
+                    stars.push(full)
+                } else {
+                    let alias = t.child(c, K_IMPORT_ALIAS)
+                    let simple = if alias == NONE { last_segment(full) } else { t.text(t.next(alias) - 1) }
+                    if simple == head {
+                        out.push("$full$tail")
+                        return out
+                    }
+                }
+            }
+        }
+        c = t.next(c)
+    }
+    // Default imports reduce to their simple name here, which the suffix match covers.
+    if !package.is_empty() { out.push("$package.$name") }
+    if !name.is_empty() && (name.byte(0) >= 97u8 && name.byte(0) <= 122u8 || is_default_import(name)) { out.push(name.clone()) }
+    for star in stars { out.push("$star.$name") }
+    out
+}
+
+fn is_default_import(name: str) -> bool {
+    name == "Deprecated" || name == "Suppress" || name == "JvmStatic" || name == "JvmName" || name == "JvmOverloads" ||
+        name == "JvmField" || name == "Throws" || name == "JvmInline" || name == "JvmSuppressWildcards" || name == "Volatile"
+}
+
+fn last_segment(s: str) -> str {
+    let from: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == 46u8 { from = i + 1 } }
+    s[from..s.len()].clone()
+}
+
+fn any_matches(patterns: Vec<regex.Matcher>, s: str) -> bool {
+    for i in 0..patterns.len() { if patterns[i].matches(s) { return true } }
+    false
+}
+
+/// Does `fq` or one of its class-name suffixes match?
+fn annotation_name_matches(fq: str, patterns: Vec<regex.Matcher>) -> bool {
+    if any_matches(patterns, fq) { return true }
+    // Skip the package: leading segments that start in lower case.
+    let at: u64 = 0
+    while at < fq.len() && fq.byte(at) >= 97u8 && fq.byte(at) <= 122u8 {
+        while at < fq.len() && fq.byte(at) != 46u8 { at += 1 }
+        at += 1
+    }
+    while at < fq.len() {
+        if any_matches(patterns, fq[at..fq.len()].clone()) { return true }
+        while at < fq.len() && fq.byte(at) != 46u8 { at += 1 }
+        at += 1
+    }
+    false
+}
+
+fn Tree.is_ignored_annotated(t: Tree, elem: u64, patterns: Vec<regex.Matcher>) -> bool {
+    let n = elem
+    while n != NONE {
+        for ann in t.annotations(n) {
+            for ty in t.annotation_types(ann) {
+                for fq in t.qualified_names(t.text(ty)) {
+                    if annotation_name_matches(fq, patterns) { return true }
+                }
+            }
+        }
+        n = t.parent(n)
+    }
+    false
+}
+
+fn Tree.is_ignored_function(t: Tree, elem: u64, signatures: Vec<str>) -> bool {
+    let n = elem
+    while n != NONE {
+        if is_function(t.kind(n)) {
+            let name = t.name(n)
+            let fq = t.function_fq_name(n)
+            for signature in signatures {
+                // A signature with parameter types needs type resolution and never matches.
+                if signature.contains("(") { continue }
+                let wanted = std.text.replace(signature, "`", "")
+                if wanted == name || wanted == fq { return true }
+            }
+        }
+        n = t.parent(n)
+    }
+    false
+}
+
+/// `KtNamedFunction.fqName`; "" for local and anonymous functions.
+fn Tree.function_fq_name(t: Tree, function: u64) -> str {
+    let out = t.name(function)
+    if out.is_empty() { return out }
+    let p = t.parent(function)
+    while p != NONE && t.kind(p) != K_SOURCE_FILE {
+        let k = t.kind(p)
+        if is_function(k) || k == K_OBJECT_LITERAL || k == K_PROPERTY { return "" }
+        if is_classlike(k) { out = "${t.name(p)}.$out" }
+        p = t.parent(p)
+    }
+    let package = t.package_name()
+    if package.is_empty() { out } else { "$package.$out" }
+}

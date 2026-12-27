@@ -1,0 +1,6 @@
+fun testFun() {
+    val (a, b, c) = Triple(1, 2, 3)
+    println(a)
+    println(b)
+    println(c)
+}

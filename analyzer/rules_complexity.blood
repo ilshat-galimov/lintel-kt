@@ -1,0 +1,486 @@
+namespace bloodlint
+
+// The complexity rule set.
+
+fn complexity_implemented(mut out: Vec<u8>) {
+    out.push(R_COMPLEX_CONDITION)
+    out.push(R_CYCLOMATIC_COMPLEX_METHOD)
+    out.push(R_LARGE_CLASS)
+    out.push(R_LONG_METHOD)
+    out.push(R_LONG_PARAMETER_LIST)
+    out.push(R_NESTED_BLOCK_DEPTH)
+    out.push(R_TOO_MANY_FUNCTIONS)
+}
+
+fn complexity_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    cyclomatic_complexity(run, f, mut out)
+    size_rules(run, f, mut out)
+    too_many_functions(run, f, mut out)
+    long_parameter_list(run, f, mut out)
+    complex_condition(run, f, mut out)
+    nested_block_depth(run, f, mut out)
+}
+
+/// `nameAsSafeName` of a function.
+fn Tree.function_name(t: Tree, function: u64) -> str {
+    let name = t.name(function)
+    if name.is_empty() { "<no name provided>" } else { name }
+}
+
+// ---- CyclomaticComplexMethod (detekt-metrics)
+
+fn Tree.text_in(t: Tree, node: u64, words: Vec<str>) -> bool {
+    for i in 0..words.len() { if t.text_is(node, words[i]) { return true } }
+    false
+}
+
+/// Does the call add complexity: a nesting function name with a trailing lambda?
+fn Tree.is_counted_call(t: Tree, call: u64, names: Vec<str>) -> bool {
+    if t.trailing_lambda(call) == NONE { return false }
+    let name = t.call_name(call)
+    name != NONE && t.text_in(name, names)
+}
+
+/// A `when_entry` whose body is a block.
+fn Tree.has_block_body(t: Tree, entry: u64) -> bool {
+    let body = t.child(entry, K_CONTROL_STRUCTURE_BODY)
+    body != NONE && t.block_of(body) != NONE
+}
+
+fn Tree.complexity(t: Tree, conf: Conf, function: u64) -> u64 {
+    let total: u64 = 0
+    let literal_end: u64 = 0
+    let i = function
+    while i < t.next(function) {
+        let k = t.kind(i)
+        // A function inside an object literal is neither counted nor visited.
+        if is_function(k) && i < literal_end {
+            i = t.next(i)
+            continue
+        }
+        if k == K_OBJECT_LITERAL && i >= literal_end { literal_end = t.next(i) }
+        if is_function(k) || k == T_ELVIS || k == T_AND || k == T_OR || k == K_IF || k == K_FOR ||
+            k == K_WHILE || k == K_DO_WHILE || k == T_CONTINUE || k == T_CONTINUE_AT || k == T_BREAK ||
+            k == T_BREAK_AT || k == K_CATCH {
+            total += 1
+        } else if k == K_WHEN_ENTRY {
+            if !conf.cyclomatic_complex_method_ignore_simple_when_entries || t.has_block_body(i) { total += 1 }
+        } else if k == K_WHEN_EXPRESSION {
+            if conf.cyclomatic_complex_method_ignore_simple_when_entries {
+                let c = i + 1
+                let block = false
+                while c < t.next(i) {
+                    if t.kind(c) == K_WHEN_ENTRY && t.has_block_body(c) { block = true }
+                    c = t.next(c)
+                }
+                if !block { total += 1 }
+            }
+        } else if k == K_CALL && !conf.cyclomatic_complex_method_ignore_nesting_functions &&
+            t.is_counted_call(i, conf.cyclomatic_complex_method_nesting_functions) {
+            total += 1
+        }
+        i += 1
+    }
+    total
+}
+
+/// The body is one `when`, possibly returned.
+fn Tree.is_single_when(t: Tree, function: u64) -> bool {
+    let body = t.body_of(function)
+    if body == NONE { return false }
+    if !t.is_block_body(body) { return t.kind(body) == K_WHEN_EXPRESSION }
+    let statements = t.child(body, K_STATEMENTS)
+    if statements == NONE { return false }
+    let first = statements + 1
+    let c = t.next(first)
+    while c < t.next(statements) {
+        if !t.is_comment(c) && t.kind(c) != T_SEMI { return false }
+        c = t.next(c)
+    }
+    if t.kind(first) == K_JUMP && t.kind(first + 1) == T_RETURN {
+        let value = t.sibling(first + 1)
+        return value != NONE && t.kind(value) == K_WHEN_EXPRESSION
+    }
+    t.kind(first) == K_WHEN_EXPRESSION
+}
+
+fn cyclomatic_complexity(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_CYCLOMATIC_COMPLEX_METHOD) { return }
+    let t = f.t
+    let threshold = run.conf.cyclomatic_complex_method_threshold
+    let i: u64 = 0
+    while i < t.n {
+        if !is_function(t.kind(i)) {
+            i += 1
+            continue
+        }
+        // Only functions outside other functions are reported.
+        let function = i
+        i = t.next(i)
+        if run.conf.cyclomatic_complex_method_ignore_single_when_expression && t.is_single_when(function) { continue }
+        if t.ancestor(function, is_object_literal) != NONE { continue }
+        let complexity = t.complexity(run.conf, function)
+        if complexity >= threshold {
+            report_decl(run, f, mut out, R_CYCLOMATIC_COMPLEX_METHOD, function,
+                "The function ${t.function_name(function)} appears to be too complex based on Cyclomatic Complexity (complexity: $complexity). Defined complexity threshold for methods is set to '$threshold'")
+        }
+    }
+}
+
+// ---- LongMethod and LargeClass
+
+/// `code[r]` = number of rows before `r` that have a non-comment token starting on them, so
+/// linesOfCode of any node is one subtraction.
+struct Lines {
+    code: Vec<u32>,
+    last: Vec<u32>,
+}
+
+fn line_index(t: Tree) -> Lines {
+    let rows = t.end_row(0) + 2
+    let code: Vec<u32> = Vec.filled<u32>(rows + 1, 0u32)
+    let last: Vec<u32> = Vec.filled<u32>(t.n, 0u32)
+    for r in 0..t.n {
+        let i = t.n - 1 - r
+        if !t.is_comment(i) {
+            if t.kind(i) == K_STRING {
+                // The Kotlin lexer splits strings per line.
+                for row in t.row(i)..=t.end_row(i) { code[row + 1] = 1u32 }
+                last[i] = t.end_row(i).to_u32()
+            } else if t.is_leaf(i) && t.end(i) > t.start(i) {
+                code[t.row(i) + 1] = 1u32
+                last[i] = t.row(i).to_u32()
+            }
+            let p = t.parent(i)
+            if p != NONE && last[i] > last[p] { last[p] = last[i] }
+        }
+    }
+    for row in 1..code.len() { code[row] += code[row - 1] }
+    Lines { code, last }
+}
+
+fn Lines.of(lines: Lines, t: Tree, node: u64) -> i64 {
+    let first = t.row(node)
+    let last = lines.last[node].to_u64()
+    if last < first { return 0 }
+    (lines.code[last + 1] - lines.code[first]).to_i64()
+}
+
+/// Both share one bottom-up pass. Each element's cached value is its own size minus the caches
+/// of its descendants of the same sort; the arrays collect those sums.
+fn size_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_LONG_METHOD) && !f.enabled(R_LARGE_CLASS) { return }
+    let t = f.t
+    let max_method = run.conf.long_method_threshold.to_i64()
+    let max_class = run.conf.large_class_threshold.to_i64()
+    let lines = line_index(t)
+    let functions: Vec<i64> = Vec.filled<i64>(t.n, 0i64)
+    let classes: Vec<i64> = Vec.filled<i64>(t.n, 0i64)
+    for r in 0..t.n {
+        let i = t.n - 1 - r
+        let k = t.kind(i)
+        let function_sum = functions[i]
+        let class_sum = classes[i]
+        if is_function(k) {
+            let body = t.body_of(i)
+            let body_lines = if body == NONE { 0 } else { lines.of(t, body) }
+            let nested = t.enclosing_function(i) != NONE
+            let size = if nested { lines.of(t, i) } else { body_lines }
+            let cached = if function_sum > 0 { size - function_sum } else { size }
+            function_sum += cached
+            let reported = if nested { body_lines } else { cached }
+            if reported >= max_method {
+                report_decl(run, f, mut out, R_LONG_METHOD, i,
+                    "The function ${t.function_name(i)} is too long ($reported). The maximum length is $max_method.")
+            }
+        }
+        if is_classlike(k) {
+            let size = lines.of(t, i)
+            let cached = if class_sum > 0 { size - class_sum } else { size }
+            class_sum += cached
+            if cached >= max_class {
+                let name = t.name(i)
+                if name.is_empty() { name = "null" }
+                report_decl(run, f, mut out, R_LARGE_CLASS, i,
+                    "Class $name is too large. Consider splitting it into smaller pieces.")
+            }
+        }
+        let p = t.parent(i)
+        if p != NONE {
+            functions[p] += function_sum
+            classes[p] += class_sum
+        }
+    }
+}
+
+// ---- TooManyFunctions
+
+fn Tree.is_counted_function(t: Tree, conf: Conf, function: u64) -> bool {
+    if conf.too_many_functions_ignore_deprecated && t.has_annotation(function, "Deprecated") { return false }
+    if conf.too_many_functions_ignore_private && t.is_private(function) { return false }
+    !(conf.too_many_functions_ignore_overridden && t.is_override(function))
+}
+
+fn Tree.direct_functions(t: Tree, conf: Conf, node: u64) -> u64 {
+    let body = t.class_body(node)
+    if body == NONE { return 0 }
+    let count: u64 = 0
+    let c = body + 1
+    while c < t.next(body) {
+        if t.kind(c) == K_FUN && t.is_counted_function(conf, c) { count += 1 }
+        c = t.next(c)
+    }
+    count
+}
+
+fn too_many_functions(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_TOO_MANY_FUNCTIONS) { return }
+    let t = f.t
+    let top: u64 = 0
+    let i: u64 = 1
+    while i < t.n {
+        let k = t.kind(i)
+        if is_function(k) {
+            if k == K_FUN && t.parent(i) == 0 && t.is_counted_function(run.conf, i) { top += 1 }
+            i = t.next(i)
+            continue
+        }
+        if is_classlike(k) {
+            let count = t.direct_functions(run.conf, i)
+            let object = k == K_OBJECT || k == K_COMPANION || k == K_OBJECT_LITERAL
+            let interface = t.is_interface(i)
+            let enumeration = t.is_enum(i)
+            let limit = if object { run.conf.too_many_functions_threshold_in_objects }
+                else if interface { run.conf.too_many_functions_threshold_in_interfaces }
+                else if enumeration { run.conf.too_many_functions_threshold_in_enums }
+                else { run.conf.too_many_functions_threshold_in_classes }
+            if count >= limit {
+                let kind = if object { "Object" } else if interface { "Interface" }
+                    else if enumeration { "Enum class" } else { "Class" }
+                let place = if object { "objects" } else if interface { "interfaces" }
+                    else if enumeration { "enum classes" } else { "classes" }
+                let name = t.name(i)
+                if name.is_empty() { name = "null" }
+                report_decl(run, f, mut out, R_TOO_MANY_FUNCTIONS, i,
+                    "$kind '$name' with '$count' functions detected. Defined threshold inside $place is set to '$limit'")
+            }
+        }
+        i += 1
+    }
+    let limit = run.conf.too_many_functions_threshold_in_files
+    if top >= limit {
+        report_file(run, f, mut out, R_TOO_MANY_FUNCTIONS,
+            "File '${f.path}' with '$top' functions detected. Defined threshold inside files is set to '$limit'")
+    }
+}
+
+// ---- LongParameterList
+
+fn Tree.counted_parameters(t: Tree, run: Run, list: u64) -> u64 {
+    let ignored = run.re.long_parameter_list_ignore_annotated_parameter
+    let count: u64 = 0
+    let c = list + 1
+    while c < t.next(list) {
+        if t.kind(c) == K_PARAM || t.kind(c) == K_CLASS_PARAM {
+            let skip = run.conf.long_parameter_list_ignore_default_parameters && t.has_default(c)
+            if !skip && !ignored.is_empty() && t.has_ignored_annotation(c, ignored) { skip = true }
+            if !skip { count += 1 }
+        }
+        c = t.next(c)
+    }
+    count
+}
+
+/// Is one of the annotations of `node` itself matched by `patterns`?
+fn Tree.has_ignored_annotation(t: Tree, node: u64, patterns: Vec<regex.Matcher>) -> bool {
+    for ann in t.annotations(node) {
+        for ty in t.annotation_types(ann) {
+            for fq in t.qualified_names(t.text(ty)) { if annotation_name_matches(fq, patterns) { return true } }
+        }
+    }
+    false
+}
+
+/// The whole type after `colon`, with modifiers such as `suspend`, which are its siblings here.
+fn Tree.type_text_after(t: Tree, param: u64, colon: u64) -> str {
+    let first = t.sibling(colon)
+    let last = first
+    let c = first
+    while c != NONE && c < t.next(param) && t.kind(c) != T_EQ {
+        if !t.is_comment(c) { last = c }
+        c = t.next(c)
+    }
+    if first == NONE { return "null" }
+    std.text.from_utf8_lossy(t.src.view_of()[t.start(first)..t.end(last)])
+}
+
+fn Tree.parameter_print(t: Tree, list: u64) -> str {
+    let out = ""
+    for p in t.parameters(list) {
+        if !out.is_empty() { out.push(", ") }
+        out.push(t.name(p))
+        let colon = t.child(p, T_COLON)
+        out.push(": ")
+        out.push(if colon == NONE { "null" } else { t.type_text_after(p, colon) })
+    }
+    out
+}
+
+fn long_parameter_list(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_LONG_PARAMETER_LIST) { return }
+    let t = f.t
+    let i: u64 = 0
+    while i < t.n {
+        let k = t.kind(i)
+        let function = is_function(k)
+        if !function && k != K_PRIMARY_CTOR && k != K_SECONDARY_CTOR {
+            i += 1
+            continue
+        }
+        // detekt's visitor does not descend into functions or constructors.
+        let at = i
+        i = t.next(i)
+        let list = if k == K_PRIMARY_CTOR { at } else { t.child(at, K_PARAMS) }
+        if list == NONE || t.is_override(at) { continue }
+        if !function && run.conf.long_parameter_list_ignore_data_classes {
+            let owner = t.enclosing_class(at)
+            if owner != NONE && t.kind(owner) == K_CLASS && t.has_modifier(owner, "data") { continue }
+        }
+        let threshold = if function { run.conf.long_parameter_list_function_threshold }
+            else { run.conf.long_parameter_list_constructor_threshold }
+        let count = t.counted_parameters(run, list)
+        if count < threshold { continue }
+        let paren = t.child(list, T_LPAREN)
+        if paren == NONE { continue }
+        let close = t.child(list, T_RPAREN)
+        let end = if close == NONE { t.end(list) } else { t.end(close) }
+        let what = if function { "function ${t.function_name(at)}" } else { "constructor" }
+        report_spot(run, f, mut out, R_LONG_PARAMETER_LIST, Spot { pos: paren, end, sig: paren, elem: list },
+            "The $what(${t.parameter_print(list)}) has too many parameters. The current threshold is set to $threshold.")
+    }
+}
+
+// ---- ComplexCondition
+
+/// Is the node a PSI `KtBinaryExpression`?
+fn Tree.is_binary(t: Tree, i: u64) -> bool {
+    let k = t.kind(i)
+    if k == K_CHECK_EXPRESSION { return t.child(i, T_IS) == NONE }
+    k == K_ADDITIVE_EXPRESSION || k == K_MULTIPLICATIVE_EXPRESSION || k == K_COMPARISON_EXPRESSION ||
+        k == K_EQUALITY_EXPRESSION || k == K_CONJUNCTION_EXPRESSION || k == K_DISJUNCTION_EXPRESSION ||
+        k == K_ELVIS_EXPRESSION || k == K_INFIX_EXPRESSION || k == K_RANGE_EXPRESSION || k == K_ASSIGNMENT
+}
+
+fn Tree.count_text(t: Tree, node: u64, a: u8) -> u64 {
+    let count: u64 = 0
+    let i = t.start(node)
+    while i + 1 < t.end(node) {
+        if t.src[i] == a && t.src[i + 1] == a {
+            count += 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+fn complex_condition(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_COMPLEX_CONDITION) { return }
+    let t = f.t
+    let threshold = run.conf.complex_condition_threshold
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if k != K_IF && k != K_WHILE && k != K_DO_WHILE { continue }
+        let paren = t.child(i, T_LPAREN)
+        if paren == NONE { continue }
+        let condition = t.sibling(paren)
+        if condition == NONE { continue }
+        let binaries: u64 = 0
+        let longest = NONE
+        for c in condition..t.next(condition) {
+            if !t.is_binary(c) { continue }
+            binaries += 1
+            if longest == NONE || t.end(c) - t.start(c) > t.end(longest) - t.start(longest) { longest = c }
+        }
+        if binaries < 2 { continue }
+        let count = t.count_text(longest, 38u8) + t.count_text(longest, 124u8) + 1
+        if count >= threshold {
+            report(run, f, mut out, R_COMPLEX_CONDITION, condition,
+                "This condition is too complex ($count). Defined complexity threshold for conditions is set to '$threshold'")
+        }
+    }
+}
+
+// ---- NestedBlockDepth
+
+/// psi-utils `isUsedForNesting`.
+fn Tree.is_used_for_nesting(t: Tree, call: u64) -> bool {
+    let name = t.call_name(call)
+    name != NONE && (t.text_is(name, "run") || t.text_is(name, "let") || t.text_is(name, "apply") ||
+        t.text_is(name, "with") || t.text_is(name, "use") || t.text_is(name, "forEach"))
+}
+
+struct Depth {
+    threshold: u64,
+    depth: u64,
+    max: u64,
+    too_deep: bool,
+}
+
+fn Depth.enter(mut d: Depth) {
+    d.depth += 1
+    if d.depth >= d.threshold {
+        d.too_deep = true
+        if d.depth > d.max { d.max = d.depth }
+    }
+}
+
+/// detekt's `FunctionDepthVisitor`; the recursion is as deep as the source is nested.
+fn Tree.visit_depth(t: Tree, node: u64, mut d: Depth) {
+    let k = t.kind(node)
+    let counts = k == K_FOR || k == K_WHILE || k == K_DO_WHILE || k == K_WHEN_EXPRESSION || k == K_TRY_EXPRESSION
+    if k == K_IF {
+        // An `else if`, or an `if` that is directly the body of a control structure, is not nesting.
+        let p = t.parent(node)
+        counts = !(t.kind(p) == K_CONTROL_STRUCTURE_BODY && t.kind(t.parent(p)) != K_WHEN_ENTRY)
+    }
+    let c = node + 1
+    if k == K_CALL {
+        // The receiver is outside the PSI call expression.
+        let receiver = t.call_receiver(node)
+        if receiver != NONE {
+            t.visit_depth(receiver, mut d)
+            c = t.next(node + 1)
+        }
+        if !t.is_used_for_nesting(node) { return }
+        counts = t.trailing_lambda(node) != NONE
+    }
+    if counts { d.enter() }
+    while c < t.next(node) {
+        if !t.is_leaf(c) { t.visit_depth(c, mut d) }
+        c = t.next(c)
+    }
+    if counts { d.depth -= 1 }
+}
+
+fn nested_block_depth(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_NESTED_BLOCK_DEPTH) { return }
+    let t = f.t
+    let i: u64 = 0
+    while i < t.n {
+        if !is_function(t.kind(i)) {
+            i += 1
+            continue
+        }
+        let function = i
+        i = t.next(i)
+        let d = Depth { threshold: run.conf.nested_block_depth_threshold, depth: 0, max: 0, too_deep: false }
+        t.visit_depth(function, mut d)
+        if d.too_deep {
+            let name = t.name(function)
+            if name.is_empty() { name = "null" }
+            report_decl(run, f, mut out, R_NESTED_BLOCK_DEPTH, function, "Function $name is nested too deeply.")
+        }
+    }
+}

@@ -1,0 +1,9 @@
+out/
+work/
+__pycache__/
+analyzer/native/lib/
+analyzer/.blood/
+.gradle/
+.kotlin/
+build/
+!plugin/build.gradle.kts

@@ -1,0 +1,175 @@
+namespace bloodlint
+
+struct BdSrc { path: str, src: str }
+
+const BD_MODS: str = ":a\ta\n:b\tb\n:c\tc\n:common\tcommon\n:common:config\tcommon/config\n"
+
+fn bd_at(path: str, src: str) -> BdSrc { BdSrc { path: "/r/$path".clone(), src: src.clone() } }
+
+/// The whole run on in-memory sources, which must be given sorted by path.
+fn bd_run(yaml: str, sources: Vec<BdSrc>, baseline: str) -> BdReport {
+    let modules = bd_modules(BD_MODS, "/r") catch { ConfigError { message } => {
+        assert message == ""
+        BdModules { list: Vec.new<BdModule>(), dirs: Map.new<str, u64>() }
+    } }
+    let rules = bd_rules(yaml, modules) catch { ConfigError { message } => {
+        assert message == ""
+        BdRules { checked: Vec.filled<bool>(4, true), rules: Vec.new<BdRule>() }
+    } }
+    let files: Vec<BdFile> = Vec.new<BdFile>()
+    for s in sources {
+        if modules.of(s.path) is .Some(id) { files.push(bd_parse(s.path, bd_relative(s.path, "/r"), id, s.src.clone())) }
+    }
+    let index = bd_index(files)
+    let outs: Vec<BdOut> = Vec.new<BdOut>()
+    for f in files { outs.push(bd_check(f, index, modules, rules)) }
+    bd_report(files, outs, modules, rules, index, baseline)
+}
+
+fn bd_text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+/// `targets kind line name;` for every edge of the file `rel`, by line.
+fn bd_edges(sources: Vec<BdSrc>, rel: str) -> str {
+    let report = bd_run("", sources, "")
+    let rows: Vec<str> = Vec.new<str>()
+    for line in bd_text(report.edges).split("\n") {
+        let p = line.split("\t")
+        if p.len() != 6 || p[3] != rel { continue }
+        let pad = if p[4].len() == 1 { "0" } else { "" }
+        rows.push("$pad${p[4]} ${p[5]}\t${p[1]} ${p[2]} ${p[4]} ${p[5]};")
+    }
+    rows.sort()
+    let out = ""
+    for row in rows { out.push(row.split("\t")[1]) }
+    out
+}
+
+fn bd_keys(path: str, src: str) -> str {
+    let f = bd_parse(path.clone(), path.clone(), 0, src.clone())
+    let names: Vec<str> = Vec.new<str>()
+    f.keys.for_each { (name: str, is_type: bool) -> () =>
+        let kind = if is_type { "" } else { "()" }
+        names.push("$name$kind")
+    }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "boundaries index: extension and generic functions and properties" {
+    assert bd_keys("/x/ext.kt", "fun String.up() = 1\nfun <T : Any> List<T>?.second(): T = x\nval Map<String, Int>.size2: Int get() = 1\nvar <T> T.tag\n    get() = 1\n    set(value) {}\n") == "ExtKt second() size2() tag() up()"
+    assert bd_keys("/x/ext.kt", "fun (() -> Unit).run2() {}\nfun @receiver:Ann(\"x\") String?.q() {}\nval f = fun(x: Int) = x\nsuspend inline fun <reified T> get(vararg a: T) {}\n") == "ExtKt f() get() q() run2()"
+}
+
+test "boundaries index: fun interface, objects, typealias and nested declarations" {
+    assert bd_keys("/x/A.kt", "fun interface Action { fun run() }\ndata object D\nobject O : Base() { class Inner; fun no() {} }\ntypealias Ids = List<Long>\nenum class E { X, Y }\nclass C(val field: Int) { companion object { const val TTL = 1 } }\nval v = object : Any() {}\n") == "AKt Action C D E Ids O v()"
+}
+
+test "boundaries index: annotations with arguments before a class" {
+    assert bd_keys("/x/A.kt", "@Target(AnnotationTarget.CLASS, x = [Foo::class])\n@Retention\npublic data class Marked(@field:Size(min = 1) val a: String)\nannotation class Note(val v: String)\n") == "Marked Note"
+    assert bd_keys("/x/A.java", "@Table(name = \"a\", indexes = {@Index(columnList = \"x\")})\npublic final class A<T> { class Inner {} }\n@interface Mark { String value(); }\nrecord R(int x) {}\nenum E { ONE(1), TWO { int f() { return 2; } }; }\ninterface I extends J {}\n") == "A E I Mark R"
+}
+
+test "boundaries index: class literals do not declare anything" {
+    assert bd_keys("/x/A.kt", "val k = Foo::class\nfun f() = Bar::class.java\nclass Z\n") == "AKt Z f() k()"
+    assert bd_keys("/x/A.java", "class A { Object o = String.class; }\n") == "A"
+}
+
+test "boundaries index: private declarations are not keys" {
+    assert bd_keys("/x/A.kt", "private class Hidden\nprivate const val X = 1\n@Suppress(\"x\") private fun f() {}\nprivate fun interface F { fun a() }\nprivate enum class E { Q }\ninternal class Seen private constructor() { private set }\nclass Next\n") == "Next Seen"
+}
+
+test "boundaries index: facade names and JvmName" {
+    assert bd_keys("/x/order-utils.kt", "fun f() {}\n") == "Order_utilsKt f()"
+    assert bd_keys("/x/a.kt", "@file:JvmName(\"Orders\")\npackage p\nfun f() {}\n") == "Orders f()"
+    assert bd_keys("/x/a.kt", "@file:Suppress(\"x\")\n@file:kotlin.jvm.JvmName(\"Z\")\nimport q.W\nfun f() {}\n") == "Z f()"
+    assert bd_keys("/x/a.kt", "class OnlyTypes\n") == "OnlyTypes"
+}
+
+fn bd_library() -> Vec<BdSrc> {
+    let out: Vec<BdSrc> = Vec.new<BdSrc>()
+    out.push(bd_at("b/src/main/kotlin/Lib.kt", "package com.b\nclass Foo { class Nested; companion object { const val C = 1 } }\nfun helper() {}\nval String.ext get() = 1\nclass Back\nclass Shadow\nclass Own\n"))
+    out.push(bd_at("b/src/main/kotlin/Util.java", "package com.b;\npublic class Util { public static void go() {} }\n"))
+    out
+}
+
+test "boundaries imports: every form" {
+    let src = bd_library()
+    src.push(bd_at("c/src/main/kotlin/K.kt", "package com.c\nimport com.b.Foo\nimport com.b.helper as h\nimport com.b.Foo.Nested\nimport com.b.Foo.Companion.C\nimport com.b.`Back`\nimport com.b.ext\nimport com.b.Foo.*\nimport java.util.List\nimport java.io.*\n"))
+    src.push(bd_at("c/src/main/java/J.java", "package com.c;\nimport static com.b.Util.go;\nimport static com.b.Util.*;\nimport com.b.Foo.Nested;\nimport static org.junit.Assert.assertTrue;\n"))
+    assert bd_edges(src, "c/src/main/kotlin/K.kt") == ":b import 2 com.b.Foo;:b import 3 com.b.helper;:b import 4 com.b.Foo.Nested;:b import 5 com.b.Foo.Companion.C;:b import 6 com.b.Back;:b import 7 com.b.ext;:b wildcard 8 com.b.Foo;EXTERNAL import 9 java.util.List;EXTERNAL wildcard 10 java.io.*;"
+    assert bd_edges(src, "c/src/main/java/J.java") == ":b import 2 com.b.Util.go;:b wildcard 3 com.b.Util;:b import 4 com.b.Foo.Nested;EXTERNAL import 5 org.junit.Assert.assertTrue;"
+}
+
+test "boundaries imports: a wildcard expands to the used names and can be shadowed" {
+    let src = bd_library()
+    src.push(bd_at("c/src/main/kotlin/K.kt", "package com.c\nimport com.b.*\nimport x.Back\nfun f(a: Foo): Back = helper().also { a.ext; Shadow; Own; a.Util }\nclass Shadow\n"))
+    src.push(bd_at("c/src/main/kotlin/Own.kt", "package com.c\nclass Own\n"))
+    assert bd_edges(src, "c/src/main/kotlin/K.kt") == ":b wildcard 2 com.b.Foo;:b wildcard 2 com.b.ext;:b wildcard 2 com.b.helper;EXTERNAL import 3 x.Back;"
+    // Java sees types only, and never imports a name that follows a dot.
+    let java = bd_library()
+    java.push(bd_at("c/src/main/java/J.java", "package com.c;\nimport com.b.*;\nclass J { Foo f; void m() { helper(); x.Util.go(); } }\n"))
+    assert bd_edges(java, "c/src/main/java/J.java") == ":b wildcard 2 com.b.Foo;"
+}
+
+test "boundaries qualified names" {
+    let src = bd_library()
+    src.push(bd_at("c/src/main/kotlin/K.kt", "package com.c\nimport com.b.Foo\nfun f() {\n    com.b\n        .Util . go()\n    com.b.Foo.Nested.x(); java.util.ArrayList<Int>()\n    this.a.b.Foo; x.y.Bar; a.com.b.Foo; com.Single; \"com.b.Back $${com.b.Back()}\" // com.b.Own\n}\n"))
+    assert bd_edges(src, "c/src/main/kotlin/K.kt") == ":b import 2 com.b.Foo;:b qualified 4 com.b.Util;:b qualified 6 com.b.Foo;EXTERNAL qualified 6 java.util.ArrayList;:b qualified 7 com.b.Back;"
+}
+
+test "boundaries same package" {
+    let src = bd_library()
+    src.push(bd_at("c/src/main/kotlin/K.kt", "package com.b\nimport x.Back\nclass Shadow<Own> {\n    fun f(a: Back, b: Own, c: Shadow) = a.Util\n    val s = \"Foo $${Util.go()}\" // Foo\n    fun g() = Foo()\n    fun h() = Foo\n}\n"))
+    assert bd_edges(src, "c/src/main/kotlin/K.kt") == "EXTERNAL import 2 x.Back;:b same-package 5 com.b.Util;:b same-package 6 com.b.Foo;"
+    let own = bd_library()
+    own.push(bd_at("b/src/main/kotlin/Z.kt", "package com.b\nval x = Foo()\n"))
+    assert bd_edges(own, "b/src/main/kotlin/Z.kt") == ""
+}
+
+test "boundaries same package: a name the file declares in any way is its own" {
+    let src = bd_library()
+    src.push(bd_at("c/src/main/kotlin/K.kt", "package com.b\nclass K {\n    companion object { const val Back = 1 }\n    fun Util() = Back\n    fun f(Own: Int) = Own + Util()\n    enum class E { Shadow, Other }\n    val x = Shadow\n}\n"))
+    src.push(bd_at("c/src/main/java/J.java", "package com.b;\nclass J {\n    static final String Back = \"\", Own = \"\";\n    int[] Util; java.util.List<String> Shadow;\n    boolean m(int Foo) { return Foo > 0 && Back != null; }\n}\n"))
+    src.push(bd_at("c/src/main/java/L.java", "package com.b;\nclass L { boolean m() { boolean b = 1 > Back; new Own(); return (Util) x; } }\n"))
+    src.push(bd_at("c/src/main/java/M.java", "package com.b;\nclass M {\n    private Back[] a;\n    void m(com.b.@N(1) Foo x, Util[]... y) {}\n}\n"))
+    assert bd_edges(src, "c/src/main/kotlin/K.kt") == ""
+    assert bd_edges(src, "c/src/main/java/J.java") == "EXTERNAL qualified 4 java.util.List;"
+    assert bd_edges(src, "c/src/main/java/L.java") == ":b same-package 2 com.b.Back;:b same-package 2 com.b.Own;:b same-package 2 com.b.Util;"
+    assert bd_edges(src, "c/src/main/java/M.java") == ":b same-package 3 com.b.Back;:b qualified 4 com.b.Foo;:b same-package 4 com.b.Foo;:b same-package 4 com.b.Util;"
+}
+
+test "boundaries resolution: unresolved and external" {
+    let src = bd_library()
+    src.push(bd_at("c/src/main/kotlin/K.kt", "package com.c\nimport com.b.Generated\nimport com.b.gen.Other\nimport org.slf4j.Logger\nimport com.b.gen.*\nval x = com.b.Missing() to org.x.Y()\n"))
+    assert bd_edges(src, "c/src/main/kotlin/K.kt") == "UNRESOLVED import 2 com.b.Generated;UNRESOLVED import 3 com.b.gen.Other;EXTERNAL import 4 org.slf4j.Logger;EXTERNAL wildcard 5 com.b.gen.*;UNRESOLVED qualified 6 com.b.Missing;EXTERNAL qualified 6 org.x.Y;"
+    assert bd_run("", src, "").summary == "3 files, 5 modules, 10 index keys, 6 references, 3 unresolved"
+}
+
+test "boundaries index: a split package gives several target modules" {
+    let src: Vec<BdSrc> = Vec.new<BdSrc>()
+    src.push(bd_at("a/src/main/kotlin/A.kt", "package p\nclass Same\n"))
+    src.push(bd_at("b/src/main/java/Same.java", "package p;\nclass Same {}\n"))
+    src.push(bd_at("c/src/main/kotlin/K.kt", "import p.Same\n"))
+    assert bd_edges(src, "c/src/main/kotlin/K.kt") == ":a|:b import 1 p.Same;"
+}
+
+test "boundaries modules: longest project dir by whole segments, src/main only" {
+    let modules = bd_modules(":\t.\n:common\tcommon\n:common:config\t/r/common/config/\n", "/r") catch { ConfigError { message } => {
+        assert message == ""
+        BdModules { list: Vec.new<BdModule>(), dirs: Map.new<str, u64>() }
+    } }
+    assert modules.of("/r/common/config/src/main/A.kt") is .Some(2)
+    assert modules.of("/r/common/src/main/A.kt") is .Some(1)
+    assert modules.of("/r/common/configx/src/main/A.kt").is_none()
+    assert modules.of("/r/src/main/A.kt") is .Some(0)
+    assert modules.of("/r/common/src/test/A.kt").is_none()
+    assert modules.of("/r/common/src/mainly/A.kt").is_none()
+    assert modules.of("/other/src/main/A.kt").is_none()
+}
+
+test "boundaries: a type name may start with underscores" {
+    let src: Vec<BdSrc> = Vec.new<BdSrc>()
+    src.push(bd_at("b/src/main/java/_Svc.java", "package com.b;\nclass _Svc {}\n"))
+    src.push(bd_at("c/src/main/java/J.java", "package com.b;\nclass J { _Svc a;\n com.b._Svc b; }\n"))
+    assert bd_edges(src, "c/src/main/java/J.java") == ":b same-package 2 com.b._Svc;:b qualified 3 com.b._Svc;"
+}

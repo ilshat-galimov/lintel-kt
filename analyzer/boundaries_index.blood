@@ -1,0 +1,568 @@
+namespace bloodlint
+
+// What one file declares and refers to, and the index of all top-level names.
+
+struct BdImport { name: str, line: u64, star: bool }
+
+struct BdChain { name: str, line: u64 }
+
+pub struct BdFile {
+    path: str,
+    /// Relative to the root.
+    rel: str,
+    module: u64,
+    kotlin: bool,
+    package: str,
+    imports: Vec<BdImport>,
+    /// Simple names bound by explicit imports.
+    explicit: Set<str>,
+    /// Top-level names other files can see, and whether each is a type.
+    keys: Map<str, bool>,
+    /// Types and type parameters declared at any depth.
+    types: Set<str>,
+    /// Every capitalised name the file declares.
+    declared: Set<str>,
+    /// Name to the line of its first use in code.
+    uses: Map<str, u64>,
+    chains: Vec<BdChain>,
+}
+
+/// `Foo` and `_Foo`.
+fn bd_capital(word: str) -> bool {
+    let i: u64 = 0
+    while i < word.len() && word.byte(i) == '_' { i += 1 }
+    i < word.len() && word.byte(i) >= 'A' && word.byte(i) <= 'Z'
+}
+
+fn bd_one_of(word: str, list: str) -> bool { " $list ".contains(" $word ") }
+
+fn bd_is_modifier(word: str) -> bool {
+    bd_one_of(word, "public private protected internal expect actual final open abstract sealed const external override lateinit tailrec vararg suspend inner enum annotation companion inline value data infix operator")
+}
+
+fn bd_is_declaration(word: str) -> bool { bd_one_of(word, "class interface object fun val var typealias") }
+
+/// After the bracket that closes the one at `i`.
+fn BdSource.balanced(s: BdSource, i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < s.len() {
+        if s.is(j, "(") || s.is(j, "[") || s.is(j, "{") { depth += 1 }
+        else if s.is(j, ")") || s.is(j, "]") || s.is(j, "}") {
+            if depth <= 1 { return j + 1 }
+            depth -= 1
+        }
+        j += 1
+    }
+    j
+}
+
+/// After the `>` that closes the `<` at `i`; `i + 1` when it is a comparison.
+fn BdSource.angles(s: BdSource, i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < s.len() && !s.is(j, ";") && !s.is(j, "{") && !s.is(j, "=") {
+        if s.is(j, "<") { depth += 1 }
+        else if s.is(j, ">") {
+            if depth <= 1 { return j + 1 }
+            depth -= 1
+        }
+        j += 1
+    }
+    i + 1
+}
+
+/// Whether the `>` at `i` closes type arguments.
+fn BdSource.closes_generic(s: BdSource, i: u64) -> bool {
+    let depth: u64 = 0
+    let j = i
+    while true {
+        if s.is(j, ">") { depth += 1 }
+        else if s.is(j, "<") {
+            depth -= 1
+            if depth == 0 { return true }
+        } else if !(s.is_name(j) || s.is(j, ".") || s.is(j, ",") || s.is(j, "?") || s.is(j, "[") || s.is(j, "]") || s.is(j, "&")) {
+            return false
+        }
+        if j == 0 { break }
+        j -= 1
+    }
+    false
+}
+
+/// After the annotation whose `@` is at `i`.
+fn BdSource.annotation_end(s: BdSource, i: u64) -> u64 {
+    let j = i + 1
+    if s.is(j + 1, ":") { j += 2 }
+    if s.is(j, "[") { return s.balanced(j) }
+    j += 1
+    while s.is(j, ".") && s.is_name(j + 1) { j += 2 }
+    if s.is(j, "<") { j = s.angles(j) }
+    if s.is(j, "(") { j = s.balanced(j) }
+    j
+}
+
+/// The name token of the `fun`, `val` or `var` whose keyword precedes `i`, past type parameters and receiver.
+fn BdSource.member_name(s: BdSource, i: u64) -> Option<u64> {
+    let j = if s.is(i, "<") { s.angles(i) } else { i }
+    let name: Option<u64> = .None
+    while j < s.len() {
+        while s.is(j, "@") { j = s.annotation_end(j) }
+        if s.is(j, "(") {
+            name = .None
+            j = s.balanced(j)
+        } else if s.is_name(j) {
+            name = .Some(j)
+            j += 1
+            if s.is(j, "<") { j = s.angles(j) }
+        } else {
+            break
+        }
+        while s.is(j, "?") { j += 1 }
+        if !s.is(j, ".") && !s.is(j, "?.") { break }
+        j += 1
+    }
+    name
+}
+
+fn BdSource.type_parameters(s: BdSource, open: u64, mut f: BdFile) {
+    let depth: u64 = 0
+    let expect = false
+    let j = open
+    while j < s.len() && !s.is(j, ";") && !s.is(j, "{") {
+        if s.is(j, "@") {
+            j = s.annotation_end(j)
+            continue
+        }
+        if s.is(j, "<") {
+            depth += 1
+            if depth == 1 { expect = true }
+        } else if s.is(j, ">") {
+            if depth <= 1 { return }
+            depth -= 1
+        } else if depth == 1 && s.is(j, ",") {
+            expect = true
+        } else if expect && depth == 1 && s.is_name(j) && !s.is(j, "reified") && !s.is(j, "in") && !s.is(j, "out") {
+            f.types.insert(s.word(j))
+            f.declared.insert(s.word(j))
+            expect = false
+        }
+        j += 1
+    }
+}
+
+/// The constants of the enum whose name is at `name`.
+fn BdSource.enum_entries(s: BdSource, name: u64, mut f: BdFile) {
+    let j = name + 1
+    while j < s.len() && !s.is(j, "{") {
+        if s.is(j, "(") { j = s.balanced(j) }
+        else if s.is(j, "<") { j = s.angles(j) }
+        else if s.is(j, "@") { j = s.annotation_end(j) }
+        else if s.is(j, ";") || s.is(j, "}") || s.is(j, "class") || s.is(j, "fun") || s.is(j, "val") { return }
+        else { j += 1 }
+    }
+    j += 1
+    while j < s.len() {
+        while s.is(j, "@") { j = s.annotation_end(j) }
+        if !s.is_name(j) { return }
+        f.declared.insert(s.word(j))
+        j += 1
+        if s.is(j, "(") { j = s.balanced(j) }
+        if s.is(j, "{") { j = s.balanced(j) }
+        if !s.is(j, ",") { return }
+        j += 1
+    }
+}
+
+/// Whether the Java name at `i` is being declared as a field, variable, parameter or method.
+fn BdSource.java_declares(s: BdSource, i: u64) -> bool {
+    if i == 0 { return false }
+    if !(s.is(i + 1, "=") || s.is(i + 1, ";") || s.is(i + 1, ",") || s.is(i + 1, ")") || s.is(i + 1, ":") || s.is(i + 1, "[") || s.is(i + 1, "(")) { return false }
+    // `Foo[] x` uses Foo, `int foo[]` declares it.
+    let j = i + 1
+    while s.is(j, "[") && s.is(j + 1, "]") { j += 2 }
+    if j > i + 1 && (s.is_name(j) || s.is(j, "...") || s.is(j, "::") || s.is(j, ">")) { return false }
+    let p = i - 1
+    if s.is(p, "...") { return true }
+    if s.is(p, "]") { return p > 0 && s.is(p - 1, "[") }
+    if s.is(p, ">") { return s.closes_generic(p) }
+    if !s.is_name(p) || (p > 0 && s.is(p - 1, "@")) { return false }
+    !bd_one_of(s.word(p), "new return throw instanceof case else extends implements throws assert yield goto")
+}
+
+/// `int A = 1, B = 2;`: the names after the first declarator.
+fn BdSource.more_declarators(s: BdSource, i: u64, mut f: BdFile) {
+    let j = i + 1
+    while j < s.len() && !s.is(j, ";") && !s.is(j, ")") && !s.is(j, "}") {
+        if s.is(j, "(") || s.is(j, "[") || s.is(j, "{") { j = s.balanced(j) }
+        else if s.is(j, "<") && s.is_name(j - 1) { j = s.angles(j) }
+        else {
+            if s.is(j, ",") && s.is_name(j + 1) && (s.is(j + 2, "=") || s.is(j + 2, ",") || s.is(j + 2, ";")) { f.declared.insert(s.word(j + 1)) }
+            j += 1
+        }
+    }
+}
+
+struct BdName { name: str, end: u64, star: bool }
+
+/// The dotted name starting at `i`, with `*` as its last part for a wildcard.
+fn BdSource.dotted(s: BdSource, i: u64) -> BdName {
+    let out = BdName { name: "", end: i, star: false }
+    if !s.is_name(i) { return out }
+    out.name = s.word(i)
+    let j = i + 1
+    while s.is(j, ".") && !out.star {
+        if s.is(j + 1, "*") { out.star = true }
+        else if s.is_name(j + 1) {
+            out.name.push(".")
+            out.name.push(s.word(j + 1))
+        } else {
+            break
+        }
+        j += 2
+    }
+    out.end = j
+    out
+}
+
+fn bd_last_part(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { from = i + 1 } }
+    name[from..name.len()].clone()
+}
+
+/// Reads `package` and the imports; the returned range of tokens is not code.
+fn BdSource.header(s: BdSource, mut f: BdFile) -> (u64, u64) {
+    let i: u64 = 0
+    while s.is(i, "@") && !s.is(i + 1, "interface") { i = s.annotation_end(i) }
+    let from = i
+    while s.is(i, ";") { i += 1 }
+    if s.is(i, "package") {
+        let name = s.dotted(i + 1)
+        f.package = name.name.clone()
+        i = name.end
+    }
+    while true {
+        while s.is(i, ";") { i += 1 }
+        if !s.is(i, "import") { break }
+        let line = s.tokens[i].line
+        i += 1
+        if s.is(i, "static") { i += 1 }
+        let name = s.dotted(i)
+        i = name.end
+        let alias = if s.is(i, "as") && s.is_name(i + 1) {
+            i += 2
+            s.word(i - 1)
+        } else {
+            bd_last_part(name.name)
+        }
+        if !name.star { f.explicit.insert(move alias) }
+        f.imports.push(BdImport { name: name.name.clone(), line, star: name.star })
+    }
+    (from, i)
+}
+
+/// The string of a `@file:JvmName("X")` among the leading annotations.
+fn BdSource.jvm_name(s: BdSource, before: u64) -> Option<str> {
+    for i in 0..before {
+        if s.is(i, "JvmName") && s.is(i + 1, "(") && i + 2 < s.len() {
+            let from = s.tokens[i + 2].from + 1
+            let to = from
+            while to < s.text.len() && s.text.byte(to) != '"' { to += 1 }
+            return .Some(s.text[from..to].clone())
+        }
+    }
+    .None
+}
+
+/// `orders.kt` -> `OrdersKt`, as kotlinc names the class that holds top-level members.
+fn bd_facade(path: str) -> str {
+    let file = bd_last_part_after(path, '/')
+    let stem = if file.ends_with(".kt") { file[0u64..file.len() - 3].clone() } else { file }
+    let out = std.bytes.Bytes.new()
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        let ok = bd_id_part(b, true)
+        let c = if !ok { '_' } else if i == 0 && b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        out.push_byte(c)
+    }
+    out.push_str("Kt")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn bd_last_part_after(path: str, sep: u8) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == sep { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+/// A declared type: its parameters, enum constants and, at the top level, its key.
+fn BdSource.declare_type(s: BdSource, name: u64, visible: bool, is_enum: bool, mut f: BdFile) {
+    let word = s.word(name)
+    f.types.insert(word.clone())
+    f.declared.insert(word.clone())
+    if visible { f.keys.insert(move word, true) }
+    if s.is(name + 1, "<") { s.type_parameters(name + 1, mut f) }
+    if is_enum { s.enum_entries(name, mut f) }
+}
+
+/// Declarations, uses and qualified names of the code outside `header`.
+fn BdSource.scan(s: BdSource, header: (u64, u64), mut f: BdFile) -> bool {
+    let facade = false
+    let depth: u64 = 0
+    let hidden: u64 = NONE
+    let declaration_name: u64 = NONE
+    let i: u64 = 0
+    while i < s.len() {
+        if i >= header.0 && i < header.1 {
+            i = header.1
+            continue
+        }
+        let t = s.tokens[i]
+        if t.kind == BD_PUNCT {
+            if s.is(i, "{") || s.is(i, "(") || s.is(i, "[") { depth += 1 }
+            else if (s.is(i, "}") || s.is(i, ")") || s.is(i, "]")) && depth > 0 { depth -= 1 }
+            else if !f.kotlin && s.is(i, "<") && i > 0 && (s.is(i - 1, "{") || s.is(i - 1, ";") || s.is(i - 1, "}") || (i > 1 && s.is(i - 2, "@")) || bd_one_of(s.word(i - 1), "public private protected static final abstract synchronized default native strictfp")) {
+                s.type_parameters(i, mut f)
+            }
+            i += 1
+            continue
+        }
+        if t.kind == BD_LITERAL {
+            i += 1
+            continue
+        }
+        let word = s.word(i)
+        let after_dot = i > 0 && (s.is(i - 1, ".") || s.is(i - 1, "?."))
+        let keyword = t.kind == BD_ID && !after_dot && !(i > 0 && s.is(i - 1, "::"))
+        let skip = i == declaration_name
+        if keyword {
+            // `private fun interface` marks the `fun`.
+            let visible = depth == 0 && hidden != i && !(i > 0 && hidden == i - 1 && s.is(i - 1, "fun"))
+            if word == "private" {
+                let j = i + 1
+                while s.is(j, "@") || bd_is_modifier(s.word(j)) { j = if s.is(j, "@") { s.annotation_end(j) } else { j + 1 } }
+                hidden = j
+                skip = true
+            } else if (word == "class" || word == "interface" || word == "enum" && !f.kotlin) && s.is_name(i + 1) {
+                let is_enum = word == "enum" || (f.kotlin && i > 0 && s.is(i - 1, "enum"))
+                s.declare_type(i + 1, visible, is_enum, mut f)
+                declaration_name = i + 1
+                skip = true
+            } else if !f.kotlin && word == "record" && s.is_name(i + 1) && (s.is(i + 2, "(") || s.is(i + 2, "<")) {
+                s.declare_type(i + 1, visible, false, mut f)
+                declaration_name = i + 1
+                skip = true
+            } else if f.kotlin && ((word == "object" && s.is_name(i + 1)) || (word == "typealias" && s.is_name(i + 1) && (s.is(i + 2, "=") || s.is(i + 2, "<")))) {
+                s.declare_type(i + 1, visible, false, mut f)
+                declaration_name = i + 1
+                skip = true
+            } else if f.kotlin && (word == "val" || word == "var" || word == "fun" && !s.is(i + 1, "interface")) {
+                if s.is(i + 1, "<") { s.type_parameters(i + 1, mut f) }
+                if s.member_name(i + 1) is .Some(name) {
+                    let member = s.word(name)
+                    f.declared.insert(member.clone())
+                    if visible {
+                        bd_callable(mut f.keys, move member)
+                        facade = true
+                    }
+                    declaration_name = name
+                }
+                skip = true
+            } else if f.kotlin && bd_is_modifier(word) && s.is_name(i + 1) && (bd_is_modifier(s.word(i + 1)) || bd_is_declaration(s.word(i + 1))) {
+                skip = true
+            }
+        }
+        if !after_dot && !bd_capital(word) && s.is(i + 1, ".") && !(word == "this" || word == "super") { s.chain(i, mut f) }
+        // `name:` declares it in Kotlin; `name =` after `(` or `,` is a named argument.
+        if f.kotlin && s.is(i + 1, ":") {
+            f.declared.insert(word.clone())
+            skip = true
+        }
+        if s.is(i + 1, "=") && i > 0 && (s.is(i - 1, "(") || s.is(i - 1, ",")) { skip = true }
+        if !f.kotlin && bd_capital(word) && s.java_declares(i) {
+            f.declared.insert(word.clone())
+            s.more_declarators(i, mut f)
+            skip = true
+        }
+        // After a dot only a Kotlin extension can come from an import.
+        if !skip && (!after_dot || f.kotlin && !bd_capital(word)) && !f.uses.contains(word) { f.uses.insert(move word, t.line) }
+        i += 1
+    }
+    facade
+}
+
+/// A type name must win over a member of the same name.
+fn bd_callable(mut keys: Map<str, bool>, move name: str) {
+    if !keys.contains(name) { keys.insert(move name, false) }
+}
+
+/// Records `a.b.C` when at least two lower-case parts precede the first capital one.
+fn BdSource.chain(s: BdSource, first: u64, mut f: BdFile) {
+    let name = s.word(first)
+    let i = first
+    let lower: u64 = 0
+    while s.is(i + 1, ".") {
+        // `a.b.@Nullable C`
+        let next = if s.is(i + 2, "@") { s.annotation_end(i + 2) } else { i + 2 }
+        if !s.is_name(next) { return }
+        lower += 1
+        i = next
+        let part = s.word(i)
+        name.push(".")
+        name.push(part)
+        if bd_capital(part) {
+            if lower >= 2 { f.chains.push(BdChain { name: move name, line: s.tokens[first].line }) }
+            return
+        }
+    }
+}
+
+fn bd_parse(path: str, rel: str, module: u64, move text: str) -> BdFile {
+    let kotlin = path.ends_with(".kt")
+    let s = bd_lex(move text, kotlin)
+    let f = BdFile {
+        path: path.clone(), rel: rel.clone(), module, kotlin, package: "",
+        imports: Vec.new<BdImport>(), explicit: Set.new<str>(), keys: Map.new<str, bool>(),
+        types: Set.new<str>(), declared: Set.new<str>(), uses: Map.new<str, u64>(), chains: Vec.new<BdChain>(),
+    }
+    let header = s.header(mut f)
+    let facade = s.scan(header, mut f)
+    if kotlin {
+        match s.jvm_name(header.0) {
+            .Some(name) => f.keys.insert(move name, true),
+            .None => if facade { f.keys.insert(bd_facade(path), true) },
+        }
+    }
+    f
+}
+
+fn bd_join(package: str, name: str) -> str { if package.is_empty() { name.clone() } else { "$package.$name" } }
+
+struct BdKey {
+    /// Sorted.
+    modules: Vec<u64>,
+    is_type: bool,
+}
+
+struct BdIndex {
+    ids: Map<str, u64>,
+    keys: Vec<BdKey>,
+    packages: Set<str>,
+}
+
+fn bd_index(files: Vec<BdFile>) -> BdIndex {
+    let index = BdIndex { ids: Map.new<str, u64>(), keys: Vec.new<BdKey>(), packages: Set.new<str>() }
+    for f in files {
+        if !f.package.is_empty() { index.packages.insert(f.package.clone()) }
+        f.keys.for_each { (name: str, is_type: bool) -> () => index.add(bd_join(f.package, name), f.module, is_type) }
+    }
+    index
+}
+
+fn BdIndex.add(mut x: BdIndex, move name: str, module: u64, is_type: bool) {
+    let id = x.ids.lookup(name) ?? x.keys.len()
+    if id == x.keys.len() {
+        x.ids.insert(move name, id)
+        x.keys.push(BdKey { modules: Vec.new<u64>(), is_type: false })
+    }
+    if is_type { x.keys[id].is_type = true }
+    if !x.keys[id].modules.contains(module) {
+        x.keys[id].modules.push(module)
+        x.keys[id].modules.sort()
+    }
+}
+
+/// The key `name`, if this file's language can name it.
+fn BdIndex.visible(x: BdIndex, name: str, kotlin: bool) -> Option<u64> {
+    let id = x.ids.lookup(name)?
+    if !kotlin && !x.keys[id].is_type { return .None }
+    .Some(id)
+}
+
+const BD_IMPORT: u8 = 0
+const BD_WILDCARD: u8 = 1
+const BD_QUALIFIED: u8 = 2
+const BD_SAME_PACKAGE: u8 = 3
+
+struct BdRef {
+    kind: u8,
+    line: u64,
+    name: str,
+    /// Index of the key, or NONE for an external or unresolved name.
+    key: u64,
+    unresolved: bool,
+}
+
+/// The longest prefix of `name` that is a key.
+fn BdIndex.longest(x: BdIndex, name: str) -> Option<(u64, u64)> {
+    let end = name.len()
+    while end > 0 {
+        if (end == name.len() || name.byte(end) == '.') && x.ids.lookup(name[0u64..end].clone()) is .Some(id) { return .Some((id, end)) }
+        end -= 1
+    }
+    .None
+}
+
+fn BdIndex.in_indexed_package(x: BdIndex, name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) == '.' && x.packages.contains(name[0u64..i].clone()) { return true } }
+    false
+}
+
+fn BdIndex.resolve(x: BdIndex, kind: u8, line: u64, name: str) -> BdRef {
+    if x.longest(name) is .Some(hit) { return BdRef { kind, line, name: name.clone(), key: hit.0, unresolved: false } }
+    BdRef { kind, line, name: name.clone(), key: NONE, unresolved: x.in_indexed_package(name) }
+}
+
+fn BdIndex.wildcard(x: BdIndex, f: BdFile, package: str, line: u64, mut out: Vec<BdRef>) {
+    if x.longest(package) is .Some(hit) {
+        out.push(BdRef { kind: BD_WILDCARD, line, name: package.clone(), key: hit.0, unresolved: false })
+    } else if x.packages.contains(package) {
+        f.uses.for_each { (name: str, _first: u64) -> () =>
+            if !f.explicit.contains(name) && !f.types.contains(name) && x.visible(bd_join(f.package, name), f.kotlin).is_none() {
+                let target = "$package.$name"
+                if x.visible(target, f.kotlin) is .Some(id) { out.push(BdRef { kind: BD_WILDCARD, line, name: move target, key: id, unresolved: false }) }
+            }
+        }
+    } else {
+        out.push(BdRef { kind: BD_WILDCARD, line, name: "$package.*", key: NONE, unresolved: false })
+    }
+}
+
+fn bd_external_root(name: str) -> bool {
+    let end: u64 = 0
+    while end < name.len() && name.byte(end) != '.' { end += 1 }
+    bd_one_of(name[0u64..end].clone(), "java javax jakarta kotlin kotlinx com org io net")
+}
+
+/// Every reference of one file, sorted by line, name and kind, without repeats.
+fn BdIndex.references(x: BdIndex, f: BdFile) -> Vec<BdRef> {
+    let all: Vec<BdRef> = Vec.new<BdRef>()
+    for i in f.imports {
+        if i.star { x.wildcard(f, i.name, i.line, mut all) } else { all.push(x.resolve(BD_IMPORT, i.line, i.name)) }
+    }
+    for c in f.chains {
+        let found = x.resolve(BD_QUALIFIED, c.line, c.name)
+        if found.key != NONE || found.unresolved || bd_external_root(c.name) { all.push(move found) }
+    }
+    f.uses.for_each { (name: str, line: u64) -> () =>
+        if bd_capital(name) && !f.declared.contains(name) && !f.explicit.contains(name) {
+            let target = bd_join(f.package, name)
+            if x.visible(target, f.kotlin) is .Some(id) && !x.keys[id].modules.contains(f.module) {
+                all.push(BdRef { kind: BD_SAME_PACKAGE, line, name: move target, key: id, unresolved: false })
+            }
+        }
+    }
+    all.sort_by { (a: BdRef, b: BdRef) -> std.Ordering =>
+        if a.line != b.line { a.line.cmp(b.line) } else if a.name != b.name { a.name.cmp(b.name) } else { a.kind.cmp(b.kind) }
+    }
+    let out: Vec<BdRef> = Vec.new<BdRef>()
+    for r in all {
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].line == r.line && out[last].kind == r.kind && out[last].name == r.name { continue }
+        }
+        out.push(BdRef { kind: r.kind, line: r.line, name: r.name.clone(), key: r.key, unresolved: r.unresolved })
+    }
+    out
+}

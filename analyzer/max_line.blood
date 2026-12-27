@@ -1,0 +1,369 @@
+namespace bloodlint
+
+// MaxLineLength: detekt's rule and StringExtensions.kt, with the regexes written out by hand.
+
+/// Java's `\s`.
+fn is_space(b: u8) -> bool { b == 32u8 || (b >= 9u8 && b <= 13u8) }
+
+fn utf16_len(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s {
+        if b & 192u8 != 128u8 { n += 1 }
+        if b >= 240u8 { n += 1 }
+    }
+    n
+}
+
+fn starts_at(s: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for k in 0..word.len() { if s[at + k] != word.byte(k) { return false } }
+    true
+}
+
+fn same_word(s: [u8], word: str) -> bool {
+    if s.len() != word.len() { return false }
+    for k in 0..word.len() { if std.text.ascii_lower(s[k]) != word.byte(k) { return false } }
+    true
+}
+
+fn is_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) }
+
+/// Would `java.net.URL(s).toURI()` succeed?
+fn is_url(s: [u8]) -> bool {
+    let n = s.len()
+    let start: u64 = 0
+    if n >= 4 && same_word(s[0u64..4u64], "url:") { start = 4 }
+    let colon = start
+    while colon < n && s[colon] != 58u8 && s[colon] != 47u8 { colon += 1 }
+    if colon >= n || s[colon] != 58u8 { return false }
+    let protocol = s[start..colon]
+    let http = same_word(protocol, "http") || same_word(protocol, "https")
+    let jar = same_word(protocol, "jar")
+    if !http && !jar && !same_word(protocol, "ftp") && !same_word(protocol, "file") &&
+        !same_word(protocol, "mailto") { return false }
+    let rest = colon + 1
+    if rest >= n { return false }
+    if jar {
+        let found = false
+        for i in rest..n { if starts_at(s, i, "!/") { found = true } }
+        if !found { return false }
+    }
+    // The URI parser: illegal characters, `%` escapes, one `#`, brackets only past the path.
+    let fragment = false
+    let query = false
+    let path_start = rest
+    if starts_at(s, rest, "//") {
+        let i = rest + 2
+        while i < n && s[i] != 47u8 && s[i] != 63u8 && s[i] != 35u8 { i += 1 }
+        if i == rest + 2 && i >= n { return false }
+        if http && !valid_port(s[(rest + 2)..i]) { return false }
+        path_start = i
+    }
+    for i in rest..n {
+        let b = s[i]
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 94u8 ||
+            b == 96u8 || b == 123u8 || b == 124u8 || b == 125u8 { return false }
+        if b == 37u8 && !(i + 2 < n && is_hex(s[i + 1]) && is_hex(s[i + 2])) { return false }
+        if b == 35u8 {
+            if fragment { return false }
+            fragment = true
+        }
+        if b == 63u8 { query = true }
+        if (b == 91u8 || b == 93u8) && !fragment && !query && i >= path_start { return false }
+    }
+    true
+}
+
+/// `URL` rejects a non-numeric port.
+fn valid_port(authority: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..authority.len() {
+        if authority[i] == 64u8 { from = i + 1 }
+    }
+    if from < authority.len() && authority[from] == 91u8 {
+        while from < authority.len() && authority[from] != 93u8 { from += 1 }
+    }
+    let colon = from
+    while colon < authority.len() && authority[colon] != 58u8 { colon += 1 }
+    for i in (colon + 1)..std.num.max(colon + 1, authority.len()) {
+        if !is_digit(authority[i]) { return false }
+    }
+    true
+}
+
+fn last_word_is_url(line: [u8]) -> bool {
+    let from = line.len()
+    while from > 0 && !is_space(line[from - 1]) { from -= 1 }
+    is_url(line[from..line.len()])
+}
+
+/// A whole markdown link title: a quoted string or a parenthesised one.
+fn is_link_title(s: [u8]) -> bool {
+    let n = s.len()
+    if n < 2 { return false }
+    let open = s[0]
+    let close = s[n - 1]
+    if open == 34u8 || open == 39u8 {
+        if close != open { return false }
+        let i: u64 = 1
+        while i < n - 1 {
+            if s[i] == open { return false }
+            if s[i] == 92u8 { i += 1 }
+            i += 1
+        }
+        return i == n - 1
+    }
+    if open != 40u8 || close != 41u8 { return false }
+    let i: u64 = 1
+    let escaped = false
+    while i < n - 1 {
+        if s[i] == 92u8 {
+            escaped = true
+            i += 1
+        } else if s[i] == 40u8 && !escaped {
+            return false
+        } else if s[i] == 41u8 && escaped {
+            return false
+        }
+        i += 1
+    }
+    i == n - 1
+}
+
+/// `\[.+\]\(URL(?:\s+TITLE)?\s*\)$`
+fn ends_with_markdown_link(line: [u8]) -> bool {
+    let n = line.len()
+    if n == 0 || line[n - 1] != 41u8 { return false }
+    let bracket = n
+    for i in 0..n {
+        if line[i] == 91u8 {
+            bracket = i
+            break
+        }
+    }
+    let end = n - 1
+    while end > 0 && is_space(line[end - 1]) { end -= 1 }
+    for p in (bracket + 2)..std.num.max(bracket + 2, n) {
+        if !(line[p] == 93u8 && p + 1 < n && line[p + 1] == 40u8) { continue }
+        let url = p + 2
+        let i = url
+        while i < end && !is_space(line[i]) { i += 1 }
+        if i == url { continue }
+        if i >= end { return true }
+        while i < end && is_space(line[i]) { i += 1 }
+        if is_link_title(line[i..end]) { return true }
+    }
+    false
+}
+
+/// `\[[\w|\.]*\]$`
+fn ends_with_reference(line: [u8]) -> bool {
+    let n = line.len()
+    if n < 2 || line[n - 1] != 93u8 { return false }
+    let i = n - 1
+    while i > 0 {
+        let b = line[i - 1]
+        if b == 91u8 { return true }
+        if !is_letter(b) && !is_digit(b) && b != 95u8 && b != 124u8 && b != 46u8 { return false }
+        i -= 1
+    }
+    false
+}
+
+/// The innermost node containing byte `at`.
+fn Tree.node_at(t: Tree, at: u64) -> u64 {
+    let node: u64 = 0
+    let c: u64 = 1
+    while c < t.next(node) {
+        if t.start(c) <= at && at < t.end(c) {
+            node = c
+            c = node + 1
+        } else if t.start(c) > at {
+            break
+        } else {
+            c = t.next(c)
+        }
+    }
+    node
+}
+
+/// Is the newline at byte `at` inside a string literal?
+fn Tree.in_string(t: Tree, at: u64) -> bool {
+    let n = t.node_at(at)
+    t.kind(n) == K_STRING || t.ancestor(n, is_string_kind) != NONE
+}
+
+fn is_string_kind(k: u16) -> bool { k == K_STRING }
+
+/// What detekt's baseline id and suppression see for a long line: a node, the byte range of its
+/// PSI text and the node it hangs under.
+struct LineElement {
+    node: u64,
+    from: u64,
+    to: u64,
+}
+
+/// The first PSI element lying wholly on the line whose text is more than blanks and quotes.
+fn Tree.line_element(t: Tree, from: u64, to: u64) -> LineElement {
+    // A line that starts inside a comment or a multi-line string has its token first.
+    let at = t.node_at(from)
+    let inner = at
+    while inner != NONE && !t.is_comment(inner) && t.kind(inner) != K_STRING { inner = t.parent(inner) }
+    if inner != NONE && t.start(inner) < from {
+        let first = from
+        while first < to && is_space(t.src[first]) { first += 1 }
+        if t.kind(inner) == K_STRING {
+            // The lexer splits a raw string at line ends; the part keeps its indentation.
+            let end = if t.end(inner) < to + 3 { t.end(inner) - 3 } else { to }
+            if end > first && first < t.end(inner) - 3 { return LineElement { node: inner, from, to: end } }
+        } else if first < t.end(inner) {
+            if !t.is_kdoc(inner) { return LineElement { node: inner, from: t.start(inner), to: t.end(inner) } }
+            let end = if t.src[first] == 42u8 { first + 1 } else { to }
+            return LineElement { node: inner, from: first, to: end }
+        }
+    }
+    let i: u64 = 1
+    while i < t.n {
+        if t.start(i) > to { break }
+        if t.start(i) >= from && t.end(i) > t.start(i) && t.is_psi_element(i) && !t.has_bound_comment(i) {
+            let end = t.psi_end(i, to)
+            if end <= to && !t.is_blank_or_quotes(i) { return LineElement { node: i, from: t.start(i), to: end } }
+        }
+        // A subtree that ends before the line holds nothing of it.
+        i = if t.end(i) <= from { t.next(i) } else { i + 1 }
+    }
+    LineElement { node: NONE, from: 0, to: 0 }
+}
+
+/// Wrapper nodes of the grammar that PSI does not have.
+fn Tree.is_psi_element(t: Tree, i: u64) -> bool {
+    let k = t.kind(i)
+    if k == K_NAV_SUFFIX || k == K_CALL_SUFFIX || k == K_STATEMENTS { return false }
+    !(k == K_NAVIGATION && t.kind(t.parent(i)) == K_CALL && i == t.parent(i) + 1)
+}
+
+/// End of the element in PSI: a function parameter has its default value, a declaration the
+/// comment that trails it on the line.
+fn Tree.psi_end(t: Tree, i: u64, line_end: u64) -> u64 {
+    let k = t.kind(i)
+    if k == K_PARAM || k == K_PARAM_MODIFIERS {
+        let param = if k == K_PARAM { i } else { t.sibling(i) }
+        if param == NONE { return t.end(i) }
+        let eq = t.sibling(param)
+        if eq != NONE && t.kind(eq) == T_EQ {
+            let value = t.sibling(eq)
+            if value != NONE { return t.end(value) }
+        }
+        return t.end(param)
+    }
+    if k == K_PROPERTY {
+        let c = t.next(i)
+        while c < t.n && t.kind(c) == T_SEMI { c = t.next(c) }
+        if c < t.n && t.is_comment(c) && t.row(c) == t.end_row(i) && t.end(c) <= line_end { return t.end(c) }
+    }
+    t.end(i)
+}
+
+/// A declaration with a KDoc or comment lines right above it starts, in PSI, at the comment.
+fn Tree.has_bound_comment(t: Tree, i: u64) -> bool {
+    if !is_declaration(t.kind(i)) { return false }
+    let c = t.prev_sibling_any(i)
+    if c == NONE || !t.is_comment(c) { return false }
+    // A comment that trails other code belongs to that code.
+    let before = t.start(c)
+    while before > 0 && (t.src[before - 1] == 32u8 || t.src[before - 1] == 9u8) { before -= 1 }
+    if before > 0 && t.src[before - 1] != 10u8 { return false }
+    if t.kind(c) == K_BLOCK_COMMENT && t.is_kdoc(c) { return true }
+    // Plain comments are not bound to declarations local to a block.
+    t.kind(t.parent(i)) != K_STATEMENTS && t.end_row(c) + 1 >= t.row(i)
+}
+
+fn Tree.is_blank_or_quotes(t: Tree, i: u64) -> bool {
+    for k in t.start(i)..t.end(i) { if !is_space(t.src[k]) && t.src[k] != 34u8 { return false } }
+    true
+}
+
+/// A comment belongs, as in PSI, to the declaration that follows it.
+fn Tree.suppression_owner(t: Tree, node: u64) -> u64 {
+    let n = node
+    while n != NONE && !t.is_comment(n) { n = t.parent(n) }
+    if n != NONE {
+        let after = t.sibling(n)
+        if after != NONE && (is_declaration(t.kind(after)) || t.kind(after) == K_CLASS_PARAM || t.kind(after) == K_ENUM_ENTRY) {
+            return after
+        }
+    }
+    node
+}
+
+fn is_declaration(k: u16) -> bool {
+    is_classlike(k) || k == K_FUN || k == K_PROPERTY || k == K_SECONDARY_CTOR
+}
+
+fn max_line_length(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_MAX_LINE_LENGTH) { return }
+    let t = f.t
+    let max = run.conf.max_line_length_max_line_length
+    let src = t.src.view_of()
+    let n = src.len()
+    let from: u64 = 0
+    if n >= 3 && src[0] == 239u8 && src[1] == 187u8 && src[2] == 191u8 { from = 3 }
+    let line: u64 = 0
+    while from < n {
+        let newline = from
+        while newline < n && src[newline] != 10u8 { newline += 1 }
+        line += 1
+        let start = from
+        from = newline + 1
+        let end = newline
+        if end > start && src[end - 1] == 13u8 { end -= 1 }
+        // A byte count below the limit cannot be too long in UTF-16 units.
+        if end - start <= max || utf16_len(src[start..end]) <= max { continue }
+        let first = start
+        while first < end && is_space(src[first]) { first += 1 }
+        if run.conf.max_line_length_exclude_package_statements && starts_at(src, first, "package ") { continue }
+        if run.conf.max_line_length_exclude_import_statements && starts_at(src, first, "import ") { continue }
+        if run.conf.max_line_length_exclude_comment_statements &&
+            (starts_at(src, first, "//") || starts_at(src, first, "/*") || starts_at(src, first, "*")) { continue }
+        let trimmed = end
+        while trimmed > first && is_space(src[trimmed - 1]) { trimmed -= 1 }
+        let text = src[start..trimmed]
+        if last_word_is_url(text) || ends_with_markdown_link(text) || ends_with_reference(text) { continue }
+        if run.conf.max_line_length_exclude_raw_strings && newline < n && t.in_string(newline) { continue }
+        report_line(run, f, mut out, line, start, end)
+    }
+}
+
+/// The finding sits at column 1 of the line but carries the line's first element.
+fn report_line(run: Run, f: File, mut out: Vec<Finding>, line: u64, start: u64, end: u64) {
+    let t = f.t
+    let found = t.line_element(start, end)
+    let node = found.node
+    // A line inside a long comment holds no element; the one at its first character decides.
+    let first = start
+    while first < end && is_space(t.src[first]) { first += 1 }
+    let elem = t.suppression_owner(if node == NONE { t.node_at(first) } else { node })
+    let rule = run.rules[R_MAX_LINE_LENGTH.to_u64()].id
+    if t.suppressed(elem, run.rules[R_MAX_LINE_LENGTH.to_u64()]) { return }
+    let r = R_MAX_LINE_LENGTH.to_u64()
+    if !run.ignore_annotated[r].is_empty() && t.is_ignored_annotated(elem, run.ignore_annotated[r]) { return }
+    if !run.conf.common[r].ignore_function.is_empty() && t.is_ignored_function(elem, run.conf.common[r].ignore_function) { return }
+    let id = ""
+    if run.want_ids {
+        let signature = if node == NONE {
+            t.signature(f.name, 0, 0u64, 0u64)
+        } else if t.is_comment(node) {
+            // The PSI parent of a bound comment is its declaration.
+            let owner = t.suppression_owner(node)
+            let under = if owner == node { t.parent(node) } else { owner }
+            t.signature_under(f.name, node, found.from, found.to, under)
+        } else {
+            t.signature(f.name, node, found.from, found.to)
+        }
+        id = "$rule:$signature"
+        if run.baseline.contains_str(id) { return }
+    }
+    out.push(Finding { rule: R_MAX_LINE_LENGTH, line, column: 1, message: "Line detected, which is longer than the defined maximum line length in the code style.", id })
+}

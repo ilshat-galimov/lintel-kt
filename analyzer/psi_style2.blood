@@ -1,0 +1,291 @@
+namespace bloodlint
+
+// Helpers and the extra options of rules_style2.
+
+// ---- options the generated `Conf` cannot hold
+
+/// ForbiddenComment's reasons and deprecated options, FunctionOnlyReturningConstant's deprecated
+/// `excludeAnnotatedFunction`.
+pub struct Style2Options {
+    /// Aligned with `forbidden_comment_comments`; `.None` gives the default message.
+    reasons: Vec<Option<str>>,
+    values: Vec<str>,
+    custom_message: str,
+    exclude_annotated: Vec<str>,
+}
+
+pub struct Style2Regexes {
+    comments: Vec<regex.Matcher>,
+    allowed: regex.Matcher,
+    exclude_annotated: Vec<regex.Matcher>,
+}
+
+fn default_style2_options() -> Style2Options {
+    let reasons: Vec<Option<str>> = Vec.new<Option<str>>()
+    reasons.push(.Some("Forbidden FIXME todo marker in comment, please fix the problem."))
+    reasons.push(.Some("Forbidden STOPSHIP todo marker in comment, please address the problem before shipping the code."))
+    reasons.push(.Some("Forbidden TODO todo marker in comment, please do the changes."))
+    Style2Options { reasons, values: Vec.new<str>(), custom_message: "", exclude_annotated: Vec.new<str>() }
+}
+
+/// Takes what an option of these two rules says beyond `Conf`; true when `Conf` has no such key.
+fn Style2Options.take(mut o: Style2Options, rule: str, option: Node) -> bool {
+    if rule == "ForbiddenComment" {
+        if option.key == "comments" {
+            o.reasons = option.reasons.clone()
+        } else if option.key == "values" {
+            o.values = list_of(option)
+            return true
+        } else if option.key == "customMessage" {
+            o.custom_message = option.value.clone()
+            return true
+        }
+    } else if rule == "FunctionOnlyReturningConstant" && option.key == "excludeAnnotatedFunction" {
+        o.exclude_annotated = list_of(option)
+        return true
+    }
+    false
+}
+
+fn compile_style2(conf: Conf, o: Style2Options) -> Style2Regexes fails { ConfigError } {
+    let comments: Vec<str> = conf.forbidden_comment_comments.map { p => "(?sm)$p" }
+    let annotated: Vec<str> = o.exclude_annotated.map { s =>
+        std.text.replace(std.text.replace(s, ".", "\\."), "*", ".*")
+    }
+    Style2Regexes {
+        comments: compile_all(comments)?,
+        allowed: compile(conf.forbidden_comment_allowed_patterns)?,
+        exclude_annotated: compile_all(annotated)?,
+    }
+}
+
+// ---- reporting at a byte range
+
+/// `report_spot` for a position apart from the element: line and column are of byte `at`, `from..to` is the text, `under` its PSI
+/// parent and suppression starts at `elem`.
+fn report_range(run: Run, f: File, mut out: Vec<Finding>, r: u8, elem: u64, under: u64, at: u64, from: u64, to: u64,
+    sig: u64, move message: str) {
+    let rule = r.to_u64()
+    if !f.on[rule] { return }
+    if f.t.suppressed(elem, run.rules[rule]) { return }
+    if !run.ignore_annotated[rule].is_empty() && f.t.is_ignored_annotated(elem, run.ignore_annotated[rule]) { return }
+    if !run.conf.common[rule].ignore_function.is_empty() &&
+        f.t.is_ignored_function(elem, run.conf.common[rule].ignore_function) { return }
+    let line: u64 = 1
+    for i in 0..at { if f.t.src[i] == 10u8 { line += 1 } }
+    let column = f.t.column(at)
+    let id = ""
+    if run.want_ids {
+        let signature = f.t.signature_under(f.name, sig, from, to, under)
+        id = "${run.rules[rule].id}:$signature"
+        if run.baseline.contains_str(id) { return }
+    }
+    out.push(Finding { rule: r, line, column, message, id })
+}
+
+// ---- comments
+
+/// The element a comment belongs to in PSI: the declaration it documents, else the comment itself.
+fn Tree.comment_owner(t: Tree, comment: u64) -> u64 {
+    let start = t.start(comment)
+    while start > 0 && (t.src[start - 1] == 32u8 || t.src[start - 1] == 9u8) { start -= 1 }
+    // A comment that trails other code is not bound to what follows.
+    if start > 0 && t.src[start - 1] != 10u8 { return comment }
+    let p = t.parent(comment)
+    let doc = t.kind(comment) == K_BLOCK_COMMENT && t.is_kdoc(comment)
+    let last = comment
+    let c = t.next(comment)
+    while c < t.next(p) {
+        // A blank line ends the binding of a plain comment.
+        if !doc && t.row(c) > t.end_row(last) + 1 { return comment }
+        if !t.is_comment(c) {
+            let k = t.kind(c)
+            let declares = is_declaration(k) || k == K_CLASS_PARAM || k == K_ENUM_ENTRY
+            return if declares && (doc || t.kind(p) != K_STATEMENTS) { c } else { comment }
+        }
+        last = c
+        c = t.next(c)
+    }
+    comment
+}
+
+/// The PSI parent of a comment whose owner is `owner`.
+fn Tree.comment_parent(t: Tree, comment: u64, owner: u64) -> u64 {
+    if owner == comment { t.parent(comment) } else { owner }
+}
+
+/// Whitespace bytes at the start of `s`.
+fn indent_of(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+fn without_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
+}
+
+fn without_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) { s[0u64..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+/// detekt's `String.getCommentContent`.
+fn comment_content(text: str) -> str {
+    if text.starts_with("//") { return without_prefix(without_prefix(text, "//"), " ") }
+    let lines: Vec<str> = Vec.new<str>()
+    for line in std.text.replace(text, "\r\n", "\n").split("\n") { lines.push(line.clone()) }
+    if lines.len() > 1 {
+        // `trimIndent` over everything after the first line.
+        let min: u64 = 1000000
+        for i in 1..lines.len() {
+            let n = indent_of(lines[i])
+            if n < lines[i].len() && n < min { min = n }
+        }
+        let trimmed: Vec<str> = Vec.new<str>()
+        trimmed.push(lines[0].clone())
+        for i in 1..lines.len() {
+            let blank = indent_of(lines[i]) == lines[i].len()
+            if blank && (i == 1 || i == lines.len() - 1) { continue }
+            let cut = std.num.min(min, lines[i].len())
+            trimmed.push(lines[i][cut..lines[i].len()].clone())
+        }
+        lines = trimmed
+    }
+    let out = ""
+    let any = false
+    for i in 0..lines.len() {
+        let full = lines[i].clone()
+        let start = full[indent_of(full)..full.len()].clone()
+        let line = if start.starts_with("/*") {
+            without_prefix(without_prefix(start, "/*"), " ")
+        } else if start.starts_with("*") && !start.starts_with("*/") {
+            without_prefix(without_prefix(start, "*"), " ")
+        } else {
+            full
+        }
+        if line.ends_with("*/") { line = without_suffix(without_suffix(line, "*/"), " ") }
+        if !any && line.is_empty() { continue }
+        if any { out.push("\n") }
+        out.push(line)
+        any = true
+    }
+    out
+}
+
+/// A `KDocSection`: its byte range and `getContent()`.
+pub struct DocSection {
+    from: u64,
+    to: u64,
+    content: str,
+}
+
+fn is_blank_byte(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+/// The sections of the KDoc `comment`: the description, and one per `@constructor`/`@property`.
+/// Other tags and their continuation lines are not part of a section's content.
+fn Tree.doc_sections(t: Tree, comment: u64) -> Vec<DocSection> {
+    let out: Vec<DocSection> = Vec.new<DocSection>()
+    let at = t.start(comment) + 3
+    let end = t.end(comment) - 2
+    let from: u64 = 0
+    let to: u64 = 0
+    let content = ""
+    let in_tag = false
+    while at < end {
+        let newline = at
+        while newline < end && t.src[newline] != 10u8 { newline += 1 }
+        let first = at
+        while first < newline && is_blank_byte(t.src[first]) { first += 1 }
+        let text = first
+        // The leading asterisk is part of the section, not of its content.
+        if at > t.start(comment) + 3 && text < newline && t.src[text] == 42u8 { text += 1 }
+        if text < newline && t.src[text] == 32u8 { text += 1 }
+        let word = text
+        while word < newline && is_blank_byte(t.src[word]) { word += 1 }
+        let line = std.text.from_utf8_lossy(t.src.view_of()[word..newline]).trim_end()
+        if line.starts_with("@") {
+            if line.starts_with("@constructor") || line.starts_with("@property") {
+                if from != 0 { out.push(DocSection { from, to, content: content.trim() }) }
+                from = 0
+                content = ""
+                in_tag = false
+                let skip = if line.starts_with("@constructor") { 12u64 } else { 9u64 }
+                line = line[skip..line.len()].trim()
+            } else {
+                in_tag = true
+            }
+        }
+        if first < newline {
+            if from == 0 { from = first }
+            to = newline
+            while to > first && is_blank_byte(t.src[to - 1]) { to -= 1 }
+        }
+        if !in_tag {
+            if !content.is_empty() { content.push("\n") }
+            content.push(line)
+        }
+        at = newline + 1
+    }
+    if from != 0 { out.push(DocSection { from, to, content: content.trim() }) }
+    out
+}
+
+// ---- blocks and literals
+
+/// `KtBlockExpression.children` of the block held by `holder` (a function or control body).
+fn Tree.block_items(t: Tree, holder: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let c = holder + 1
+    while c < t.next(holder) {
+        let k = t.kind(c)
+        if k == K_STATEMENTS {
+            c = c + 1
+            continue
+        }
+        let skipped = k == T_LBRACE || k == T_RBRACE || k == T_SEMI || t.is_comment(c) && !(k == K_BLOCK_COMMENT && t.is_kdoc(c))
+        if !skipped { out.push(c) }
+        c = t.next(c)
+    }
+    out
+}
+
+/// The only expression of a control structure body, or NONE.
+fn Tree.single_expression(t: Tree, body: u64) -> u64 {
+    if body == NONE { return NONE }
+    let items = t.block_items(body)
+    if items.len() == 1 { items[0] } else { NONE }
+}
+
+fn is_literal(k: u16) -> bool {
+    k == K_BOOLEAN_LITERAL || k == K_INTEGER_LITERAL || k == K_LONG_LITERAL || k == K_HEX_LITERAL || k == K_BIN_LITERAL ||
+        k == K_UNSIGNED_LITERAL || k == K_REAL_LITERAL || k == K_CHARACTER_LITERAL
+}
+
+/// A string template without `$name` or `${}`.
+fn Tree.is_plain_string(t: Tree, i: u64) -> bool {
+    t.kind(i) == K_STRING && !t.has_descendant(i, K_INTERPOLATED_IDENTIFIER) && !t.has_descendant(i, K_INTERPOLATED_EXPRESSION)
+}
+
+fn is_loop(k: u16) -> bool { k == K_FOR || k == K_WHILE || k == K_DO_WHILE }
+
+fn is_modifier_list(k: u16) -> bool {
+    k == K_MODIFIERS || k == K_PARAM_MODIFIERS || k == K_TYPE_MODIFIERS || k == K_TYPE_PARAMETER_MODIFIERS ||
+        k == K_TYPE_PROJECTION_MODIFIERS
+}
+
+/// detekt's order of modifier keywords, from 1; 0 for a keyword it does not list.
+fn modifier_rank(word: str) -> u64 {
+    let order = ["public", "protected", "private", "internal", "expect", "actual", "final", "open", "abstract", "sealed",
+        "const", "external", "override", "lateinit", "tailrec", "vararg", "suspend", "inner", "enum", "annotation", "fun",
+        "companion", "inline", "value", "infix", "operator", "data"]
+    for i in 0..order.len() { if word == order[i] { return i + 1 } }
+    0
+}
+
+/// Is `text` what `String.toLongOrNull` accepts?
+fn is_long_text(text: str) -> bool {
+    let from: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if from >= text.len() || text.len() - from > 19 { return false }
+    for i in from..text.len() { if text.byte(i) < 48u8 || text.byte(i) > 57u8 { return false } }
+    true
+}

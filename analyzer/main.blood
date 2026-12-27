@@ -1,0 +1,196 @@
+namespace bloodlint
+
+// blood-lint [--config FILE[,FILE...]] [--no-defaults] [--baseline FILE] [--report xml:FILE] [--base-path DIR]
+//        [--print-ids] [--jobs 1] FILELIST|DIR...
+// blood-lint boundaries ...   (boundaries.blood)
+
+const USAGE: str = "usage: blood-lint [--config FILE[,FILE...]] [--no-defaults] [--baseline FILE] [--report xml:FILE] [--base-path DIR] [--print-ids] [--jobs 1] FILELIST|DIR...\n       blood-lint boundaries --rules FILE --modules FILE ... FILELIST|DIR..."
+
+struct Args {
+    configs: Vec<str>,
+    /// The configs stand alone instead of on top of detekt's defaults.
+    no_defaults: bool,
+    baseline: str,
+    report: str,
+    base_path: str,
+    print_ids: bool,
+    serial: bool,
+    inputs: Vec<str>,
+}
+
+fn parse_args(args: Vec<str>) -> Option<Args> {
+    let out = Args {
+        configs: Vec.new<str>(), no_defaults: false, baseline: "", report: "", base_path: "", print_ids: false, serial: false,
+        inputs: Vec.new<str>(),
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--print-ids" { out.print_ids = true }
+        else if arg == "--no-defaults" { out.no_defaults = true }
+        else if !arg.starts_with("--") { out.inputs.push(arg) }
+        else {
+            if i >= args.len() { return .None }
+            let value = args[i].clone()
+            i += 1
+            if arg == "--config" { for c in value.split(",") { if !c.is_empty() { out.configs.push(c.clone()) } } }
+            else if arg == "--baseline" { out.baseline = value }
+            else if arg == "--report" {
+                if !value.starts_with("xml:") { return .None }
+                out.report = value[4u64..value.len()].clone()
+            }
+            else if arg == "--base-path" { out.base_path = value }
+            else if arg == "--jobs" { out.serial = value == "1" }
+            else { return .None }
+        }
+    }
+    if out.inputs.is_empty() { return .None }
+    .Some(out)
+}
+
+fn walk(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => walk(path, mut out)?,
+            .File => if path.ends_with(".kt") { out.push(move path) },
+            _ => {},
+        }
+    }
+}
+
+fn absolute(path: str, cwd: str) -> str {
+    let joined = if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+    std.path.normalize(joined)
+}
+
+fn collect(inputs: Vec<str>, cwd: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = Vec.new<str>()
+    for input in inputs {
+        let path = absolute(input, cwd)
+        if path.ends_with(".txt") {
+            for line in std.sys.Fs.read_text(path)?.split("\n") {
+                let file = line.trim()
+                if !file.is_empty() { out.push(absolute(file, cwd)) }
+            }
+        } else if std.sys.Fs.stat(path)?.kind == .Dir {
+            walk(path, mut out)?
+        } else {
+            out.push(move path)
+        }
+    }
+    out
+}
+
+/// One worker: takes the next unclaimed path until none is left.
+fn lint_some(run: Run, paths: Vec<str>, next: std.sync.Atomic<u64>) -> Vec<FileResult> needs { Ktp, std.sys.Fs } {
+    let out: Vec<FileResult> = Vec.new<FileResult>()
+    while true {
+        let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= paths.len() { break }
+        let result = lint_file(run, paths[i])
+        result.index = i
+        out.push(move result)
+    }
+    out
+}
+
+/// Results in the order of `paths`.
+fn lint_all(run: Run, paths: Vec<str>, serial: bool) -> Vec<FileResult> needs { Ktp, std.sys.Fs, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    if serial { return lint_some(run, paths, next) }
+    let out: Vec<FileResult> = Vec.new<FileResult>()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Vec<FileResult>, std.tasks.NoError>>()
+        for _w in 0..std.tasks.Tasks.width() { tasks.push_linear(fork { lint_some(run, paths, next) }) }
+        tasks.drain_with { move task => for r in move std.tasks.Task.join_ok(move task) { out.push(r) } }
+    }
+    out.sort_by { (a: FileResult, b: FileResult) -> std.Ordering => a.index.cmp(b.index) }
+    out
+}
+
+fn load_run(args: Args, cwd: str) -> Run needs { Ktp, std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
+    let settings = default_settings()
+    if args.no_defaults { settings.drop_defaults() }
+    for config in args.configs {
+        let text = std.sys.Fs.read_text(absolute(config, cwd)) catch { _ => fail ConfigError { message: "cannot read $config" } }
+        settings.apply(config, text)?
+    }
+    for rule in settings.unimplemented { std.sys.Stdio.eprintln("blood-lint: warning: rule $rule is active but not implemented") }
+    let baseline: Set<str> = Set.new<str>()
+    if !args.baseline.is_empty() {
+        let text = std.sys.Fs.read_text(absolute(args.baseline, cwd)) catch { _ => fail ConfigError { message: "cannot read ${args.baseline}" } }
+        baseline = baseline_ids(text)
+    }
+    let want_ids = args.print_ids || !args.baseline.is_empty()
+    make_run(move settings, kind_table(), want_ids, move baseline)?
+}
+
+fn lint(run: Run, args: Args, cwd: str) -> u8 needs { Ktp, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let paths = collect(args.inputs, cwd)?
+    paths.sort()
+    let results = lint_all(run, paths, args.serial)
+    let base = absolute(if args.base_path.is_empty() { cwd.clone() } else { args.base_path.clone() }, cwd)
+    let base_dir = if base.ends_with("/") { base } else { "$base/" }
+    let out = std.bytes.Bytes.new()
+    let xml = std.bytes.Bytes.new()
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<checkstyle version=\"4.3\">\n")
+    let broken = false
+    let found = false
+    for i in 0..results.len() {
+        if !results[i].failure.is_empty() {
+            std.sys.Stdio.eprintln(results[i].failure)
+            broken = true
+        }
+        if results[i].parse_errors { std.sys.Stdio.eprintln("syntax errors: ${paths[i]}") }
+        if results[i].misread > 0 { std.sys.Stdio.eprintln("misread declaration: ${paths[i]}:${results[i].misread}") }
+        if results[i].findings.is_empty() { continue }
+        found = true
+        for f in results[i].findings {
+            if args.print_ids {
+                out.push_str(f.id)
+                out.push_byte(10u8)
+            } else {
+                render_tsv(run, paths[i], f, mut out)
+            }
+        }
+        if !args.report.is_empty() {
+            let name = if paths[i].starts_with(base_dir) { paths[i][base_dir.len()..paths[i].len()].clone() } else { paths[i].clone() }
+            render_xml_file(run, name, results[i].findings, mut xml)
+        }
+    }
+    if !args.report.is_empty() {
+        xml.push_str("</checkstyle>")
+        std.sys.Fs.write(absolute(args.report, cwd), xml.view_of().to_vec())?
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    if broken { return 2u8 }
+    if found { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Ktp } {
+        let argv = std.os.args()
+        if !argv.is_empty() && argv[0] == "boundaries" { return bd_main(argv) }
+        let .Some(args) = parse_args(argv) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let cwd = std.sys.Env.var("PWD") ?? "/"
+        try {
+            let run = load_run(args, cwd)?
+            lint(run, args, cwd)?
+        } catch {
+            ConfigError { message } => {
+                std.sys.Stdio.eprintln("blood-lint: $message")
+                2u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("blood-lint: cannot read input or write output")
+                2u8
+            },
+        }
+    }
+}

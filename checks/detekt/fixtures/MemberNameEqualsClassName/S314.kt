@@ -1,0 +1,3 @@
+class MethodNameEqualsClassName {
+    fun methodNameEqualsClassName() {}
+}

@@ -1,0 +1,375 @@
+namespace bloodlint
+
+// Helpers of rules_style.blood: PSI parents, block statements, types and the per-file name index.
+
+// ---- PSI shape
+
+/// The parent in PSI: an accessor on its own line is a sibling of its property here.
+fn Tree.psi_parent(t: Tree, i: u64) -> u64 {
+    let p = t.parent(i)
+    let k = t.kind(i)
+    if k != K_GETTER && k != K_SETTER || t.kind(p) == K_PROPERTY { return p }
+    let s = t.prev_sibling(i)
+    while s != NONE && (t.kind(s) == K_GETTER || t.kind(s) == K_SETTER) { s = t.prev_sibling(s) }
+    if s != NONE && t.kind(s) == K_PROPERTY { s } else { p }
+}
+
+/// End of the PSI text of a property, accessors included.
+fn Tree.property_end(t: Tree, property: u64) -> u64 {
+    let end = t.end(property)
+    let s = t.sibling(property)
+    while s != NONE && (t.kind(s) == K_GETTER || t.kind(s) == K_SETTER) {
+        end = t.end(s)
+        s = t.sibling(s)
+    }
+    end
+}
+
+// ---- the text of a declaration in PSI
+
+/// Is there nothing but blanks between the start of the line and byte `at`?
+fn Tree.line_starts_at(t: Tree, at: u64) -> bool {
+    let i = at
+    while i > 0 && (t.src[i - 1] == 32u8 || t.src[i - 1] == 9u8 || t.src[i - 1] == 13u8) { i -= 1 }
+    i == 0 || t.src[i - 1] == 10u8
+}
+
+/// The first node of the property or class `i` in PSI, which binds the comments before it: from
+/// the nearest KDoc, else from the first comment not separated by a blank line.
+fn Tree.leading_node(t: Tree, i: u64) -> u64 {
+    let first = i
+    let c = i
+    while c > 1 && t.is_comment(c - 1) {
+        c -= 1
+        if !t.line_starts_at(t.start(c)) { break }
+        if t.kind(c) == K_BLOCK_COMMENT && t.is_kdoc(c) { return c }
+        let newlines: u64 = 0
+        for b in t.end(c)..t.start(first) { if t.src[b] == 10u8 { newlines += 1 } }
+        // A KDoc binds across blank lines, so look further even after one.
+        if newlines <= 1 && t.row(first) - t.end_row(c) <= 1 { first = c }
+    }
+    first
+}
+
+/// The end of a declaration that binds the comments after it on the same line; `semicolon` also
+/// takes a `;`.
+fn Tree.trailing_end(t: Tree, from: u64, semicolon: bool) -> u64 {
+    let end = from
+    let size = t.src.len()
+    while true {
+        let p = end
+        while p < size && (t.src[p] == 32u8 || t.src[p] == 9u8) { p += 1 }
+        if p + 1 < size && t.src[p] == 47u8 && t.src[p + 1] == 47u8 {
+            while p < size && t.src[p] != 10u8 && t.src[p] != 13u8 { p += 1 }
+            return p
+        }
+        if p + 1 < size && t.src[p] == 47u8 && t.src[p + 1] == 42u8 {
+            let depth: u64 = 1
+            p += 2
+            while p + 1 < size && depth > 0 {
+                if t.src[p] == 42u8 && t.src[p + 1] == 47u8 {
+                    depth -= 1
+                    p += 2
+                } else if t.src[p] == 47u8 && t.src[p + 1] == 42u8 {
+                    depth += 1
+                    p += 2
+                } else {
+                    p += 1
+                }
+            }
+            end = p
+        } else if semicolon && p < size && t.src[p] == 59u8 {
+            end = p + 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+/// Start of a function parameter in PSI: its modifiers are a preceding sibling here.
+fn Tree.parameter_start(t: Tree, param: u64) -> u64 {
+    let modifiers = t.prev_sibling(param)
+    if modifiers != NONE && t.kind(modifiers) == K_PARAM_MODIFIERS { t.start(modifiers) }
+    else { t.start(t.kdoc_node(param)) }
+}
+
+/// End of a function parameter in PSI: after its default value and the comments on that line.
+fn Tree.parameter_end(t: Tree, param: u64) -> u64 {
+    let eq = t.sibling(param)
+    let end = if eq != NONE && t.kind(eq) == T_EQ { t.end(t.sibling(eq)) } else { t.end(param) }
+    t.trailing_end(end, false)
+}
+
+/// Is the declaration inside a function, lambda, initializer or object literal?
+fn Tree.is_local_class(t: Tree, class: u64) -> bool {
+    let p = t.parent(class)
+    while p != NONE && t.kind(p) != K_SOURCE_FILE {
+        let k = t.kind(p)
+        if t.is_misread_class_body(p) { return false }
+        if k != K_CLASS_BODY && k != K_ENUM_BODY && (!is_classlike(k) || k == K_OBJECT_LITERAL) { return true }
+        p = t.parent(p)
+    }
+    false
+}
+
+/// Is `i` a `KtBlockExpression` child that counts: a statement or a KDoc?
+fn Tree.is_block_child(t: Tree, i: u64) -> bool {
+    let k = t.kind(i)
+    if t.is_comment(i) { return k == K_BLOCK_COMMENT && t.is_kdoc(i) }
+    k != T_SEMI && k != T_LBRACE && k != T_RBRACE && k != K_STATEMENTS
+}
+
+/// Statements of the block that holds `statements`.
+fn Tree.statement_count(t: Tree, statements: u64) -> u64 {
+    let count: u64 = 0
+    let c = statements + 1
+    while c < t.next(statements) {
+        if !t.is_comment(c) && t.kind(c) != T_SEMI { count += 1 }
+        c = t.next(c)
+    }
+    count
+}
+
+fn is_loop_or_if(k: u16) -> bool { k == K_IF || k == K_FOR || k == K_WHILE || k == K_DO_WHILE }
+
+/// Is `i` the first child of kind `simple_identifier` or `type_identifier` of its parent?
+fn Tree.is_first_of_kind(t: Tree, i: u64) -> bool { t.child(t.parent(i), t.kind(i)) == i }
+
+// ---- types
+
+fn is_type_node(k: u16) -> bool {
+    k == K_USER_TYPE || k == K_NULLABLE_TYPE || k == K_FUNCTION_TYPE || k == K_PARENTHESIZED_TYPE ||
+        k == K_PARENTHESIZED_USER_TYPE || k == K_NOT_NULLABLE_TYPE
+}
+
+/// The first type among the direct children of `node`, or NONE.
+fn Tree.first_type(t: Tree, node: u64) -> u64 {
+    let c = node + 1
+    while c < t.next(node) {
+        if is_type_node(t.kind(c)) { return c }
+        c = t.next(c)
+    }
+    NONE
+}
+
+/// The type after the `:` that is a direct child of `node`, or NONE.
+fn Tree.declared_type(t: Tree, node: u64) -> u64 {
+    let colon = t.child(node, T_COLON)
+    if colon == NONE { return NONE }
+    let c = t.sibling(colon)
+    while c != NONE && !is_type_node(t.kind(c)) { c = t.sibling(c) }
+    c
+}
+
+/// PSI has no element for parentheses around a type.
+fn Tree.unwrapped_type(t: Tree, node: u64) -> u64 {
+    let n = node
+    while n != NONE && (t.kind(n) == K_PARENTHESIZED_TYPE || t.kind(n) == K_PARENTHESIZED_USER_TYPE) { n = t.first_type(n) }
+    n
+}
+
+/// `typeArgumentsAsTypes`: type arguments of a user type; receiver, parameters and result of a
+/// function type.
+fn Tree.type_arguments_of(t: Tree, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let k = t.kind(node)
+    if k == K_USER_TYPE {
+        let arguments = NONE
+        let c = node + 1
+        while c < t.next(node) {
+            if t.kind(c) == K_TYPE_ID { arguments = NONE }
+            if t.kind(c) == K_TYPE_ARGUMENTS { arguments = c }
+            c = t.next(c)
+        }
+        if arguments == NONE { return out }
+        let a = arguments + 1
+        while a < t.next(arguments) {
+            if t.kind(a) == K_TYPE_PROJECTION {
+                let ty = t.first_type(a)
+                if ty != NONE { out.push(ty) }
+            }
+            a = t.next(a)
+        }
+    } else if k == K_FUNCTION_TYPE {
+        let c = node + 1
+        while c < t.next(node) {
+            if t.kind(c) == K_FUNCTION_TYPE_PARAMETERS {
+                let a = c + 1
+                while a < t.next(c) {
+                    if is_type_node(t.kind(a)) { out.push(a) }
+                    if t.kind(a) == K_PARAM {
+                        let ty = t.declared_type(a)
+                        if ty != NONE { out.push(ty) }
+                    }
+                    a = t.next(a)
+                }
+            } else if is_type_node(t.kind(c)) {
+                out.push(c)
+            } else if t.kind(c) == K_RECEIVER_TYPE {
+                let ty = t.first_type(c)
+                if ty != NONE { out.push(ty) }
+            }
+            c = t.next(c)
+        }
+    }
+    out
+}
+
+// ---- calls
+
+/// The first `KtCallExpression` below `node` in PSI preorder: a receiver comes before its call.
+fn Tree.first_psi_call(t: Tree, node: u64) -> u64 {
+    for c in node..t.next(node) {
+        if t.kind(c) != K_CALL { continue }
+        let receiver = t.call_receiver(c)
+        if receiver != NONE {
+            let inner = t.first_psi_call(receiver)
+            if inner != NONE { return inner }
+        }
+        return c
+    }
+    NONE
+}
+
+/// The expression of a `value_argument`, without its name and spread operator.
+fn Tree.argument_expression(t: Tree, argument: u64) -> u64 {
+    let found = NONE
+    let c = argument + 1
+    while c < t.next(argument) {
+        if !t.is_comment(c) { found = c }
+        c = t.next(c)
+    }
+    if found != NONE && t.kind(found) == K_SPREAD_EXPRESSION {
+        let inner = t.child(found, T_STAR)
+        if inner != NONE { found = t.sibling(inner) }
+    }
+    found
+}
+
+// ---- the name index
+
+/// A reference expression.
+const USE_REFERENCE: u8 = 1
+/// The name of a named argument.
+const USE_ARGUMENT_NAME: u8 = 2
+/// A segment of the package directive or of an import.
+const USE_IMPORT: u8 = 4
+/// The name of a local property; not a reference.
+const USE_LOCAL: u8 = 8
+
+pub struct NameUse {
+    name: str,
+    at: u64,
+    sort: u8,
+}
+
+pub struct NameIndex {
+    /// Sorted by name, then position.
+    uses: Vec<NameUse>,
+    /// The file indexes something (`a[i]`), which calls `get`.
+    indexes: bool,
+}
+
+fn NameIndex.add(mut index: NameIndex, t: Tree, i: u64, sort: u8) {
+    index.uses.push(NameUse { name: std.text.replace(t.text(i), "`", ""), at: i, sort })
+}
+
+/// The sort of the `simple_identifier` `i`, or `.None` when it declares a name.
+fn Tree.identifier_sort(t: Tree, i: u64) -> Option<u8> {
+    let p = t.parent(i)
+    let k = t.kind(p)
+    if k == K_IDENTIFIER { return .Some(USE_IMPORT) }
+    if (k == K_FUN || k == K_PARAM || k == K_CLASS_PARAM || k == K_VARIABLE_DECLARATION || k == K_ENUM_ENTRY ||
+        k == K_PARAMETER_WITH_OPTIONAL_TYPE || k == K_CATCH) && t.is_first_of_kind(i) { return .None }
+    if k == K_VALUE_ARGUMENT {
+        let after = t.sibling(i)
+        if after != NONE && t.kind(after) == T_EQ { return .Some(USE_ARGUMENT_NAME) }
+    }
+    .Some(USE_REFERENCE)
+}
+
+/// Is the `type_identifier` `i` a reference, not a declared name or a `this@` label?
+fn Tree.is_type_reference_name(t: Tree, i: u64) -> bool {
+    let p = t.parent(i)
+    let k = t.kind(p)
+    if (k == K_CLASS || k == K_OBJECT || k == K_COMPANION || k == K_TYPE_PARAMETER || k == K_TYPE_ALIAS ||
+        k == K_IMPORT_ALIAS) && t.is_first_of_kind(i) { return false }
+    if k == K_THIS_EXPRESSION { return false }
+    if k == K_SUPER_EXPRESSION {
+        let before = t.prev_sibling(i)
+        if before != NONE && t.src[t.end(before) - 1] == 64u8 { return false }
+    }
+    true
+}
+
+/// Is the property (`property_declaration` or `when_subject`) a local one?
+fn Tree.is_local_property(t: Tree, property: u64) -> bool {
+    if t.kind(property) == K_WHEN_SUBJECT { return true }
+    let p = t.parent(property)
+    let k = t.kind(p)
+    k != K_SOURCE_FILE && k != K_CLASS_BODY && k != K_ENUM_BODY && !t.is_misread_class_body(p)
+}
+
+/// The grammar reads the body after `class A : B by c {` as a lambda passed to `c`.
+fn Tree.is_misread_class_body(t: Tree, statements: u64) -> bool {
+    if t.kind(statements) != K_STATEMENTS { return false }
+    let p = t.parent(statements)
+    if t.kind(p) != K_LAMBDA { return false }
+    p = t.parent(p)
+    // A lambda inside the parentheses of the delegate is a real one.
+    while p != NONE && t.kind(p) != K_STATEMENTS && t.kind(p) != K_FUN_BODY && t.kind(p) != K_CLASS_BODY &&
+        t.kind(p) != K_VALUE_ARGUMENT {
+        if t.kind(p) == K_EXPLICIT_DELEGATION { return true }
+        p = t.parent(p)
+    }
+    false
+}
+
+fn Tree.name_index(t: Tree) -> NameIndex {
+    let index = NameIndex { uses: Vec.new<NameUse>(), indexes: false }
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if k == K_SIMPLE_ID {
+            match t.identifier_sort(i) {
+                .Some(sort) => index.add(t, i, sort),
+                .None => {},
+            }
+        } else if k == K_TYPE_ID {
+            if t.is_type_reference_name(i) { index.add(t, i, USE_REFERENCE) }
+        } else if k == K_INTERPOLATED_IDENTIFIER {
+            index.add(t, i, USE_REFERENCE)
+        } else if k == K_INDEXING_SUFFIX {
+            index.indexes = true
+        } else if (k == K_PROPERTY || k == K_WHEN_SUBJECT) && t.is_local_property(i) {
+            let name = t.name_node(i)
+            if name != NONE { index.add(t, name, USE_LOCAL) }
+        }
+    }
+    index.uses.sort_by { (a: NameUse, b: NameUse) -> std.Ordering =>
+        if a.name == b.name { a.at.cmp(b.at) } else { std.text.cmp(a.name, b.name) }
+    }
+    index
+}
+
+/// Is there a use of `name` of one of the `sorts` (a sum of the `USE_*` bits) among the nodes `from..to`?
+fn NameIndex.has(index: NameIndex, name: str, from: u64, to: u64, sorts: u8) -> bool {
+    let low: u64 = 0
+    let high = index.uses.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let order = std.text.cmp(index.uses[mid].name, name)
+        let before = match order {
+            .Less => true,
+            .Greater => false,
+            .Equal => index.uses[mid].at < from,
+        }
+        if before { low = mid + 1 } else { high = mid }
+    }
+    let i = low
+    while i < index.uses.len() && index.uses[i].at < to && index.uses[i].name == name {
+        if sorts & index.uses[i].sort != 0u8 { return true }
+        i += 1
+    }
+    false
+}

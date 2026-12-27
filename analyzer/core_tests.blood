@@ -1,0 +1,96 @@
+namespace bloodlint
+
+const EMPTY_FUN: str = "fun f() {}\n"
+
+test "config: later files and set level switches win" {
+    provide { Ktp } {
+        assert lines(EMPTY_FUN, R_EMPTY_FUNCTION_BLOCK) == "1;"
+        assert lines_with("empty-blocks:\n  active: false\n", EMPTY_FUN, R_EMPTY_FUNCTION_BLOCK) == ""
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    active: false # off\n", EMPTY_FUN, R_EMPTY_FUNCTION_BLOCK) == ""
+        assert lines_with("empty-blocks:\n  excludes: ['**/main/**']\n", EMPTY_FUN, R_EMPTY_FUNCTION_BLOCK) == ""
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    includes:\n      - '**/other/**'\n", EMPTY_FUN, R_EMPTY_FUNCTION_BLOCK) == ""
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    excludes: \"**/x/**, **/*.kt\"\n", EMPTY_FUN, R_EMPTY_FUNCTION_BLOCK) == ""
+    }
+}
+
+test "config: block list items that are maps give their value" {
+    let nodes = parse_yaml("style:\n  ForbiddenComment:\n    comments:\n      - reason: 'why'\n        value: 'A:'\n      - 'B:'\n") catch { _ => { assert false
+        Vec.new<Node>() } }
+    assert nodes[0].children[0].children[0].items.len() == 2
+    assert nodes[0].children[0].children[0].items[0] == "A:"
+}
+
+test "config: unknown keys and bad values are errors, unimplemented rules are listed" {
+    let settings = default_settings()
+    let message = ""
+    settings.apply("c.yml", "style:\n  ReturnCount:\n    maxx: 3\n") catch { ConfigError { message: m } => { message = m } }
+    assert message == "c.yml: style.ReturnCount.maxx: unknown key"
+    message = ""
+    settings.apply("c.yml", "style:\n  ReturnCount:\n    max: x\n") catch { ConfigError { message: m } => { message = m } }
+    assert message == "c.yml: style.ReturnCount.max: bad value"
+    settings.apply("c.yml", "style:\n  WildcardImport:\n    active: true\nbuild:\n  maxIssues: 0\n") catch { _ => { assert false } }
+    assert settings.unimplemented.len() == 1
+}
+
+test "globs follow java.nio" {
+    let m = compile(glob_to_regex("**/test/**")) catch { _ => { return } }
+    assert m.matches("/a/test/B.kt")
+    assert !m.matches("/a/latest/B.kt")
+    let k = compile(glob_to_regex("**/*.kts")) catch { _ => { return } }
+    assert k.matches("/a/b.kts") && !k.matches("/a/b.kt")
+}
+
+test "ignoreAnnotated and ignoreFunction" {
+    provide { Ktp } {
+        let src = "package p\nimport x.y.Gen\n@Gen\nclass A { fun f() {} }\n"
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    ignoreAnnotated: ['Gen']\n", src, R_EMPTY_FUNCTION_BLOCK) == ""
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    ignoreAnnotated: ['x.y.*']\n", src, R_EMPTY_FUNCTION_BLOCK) == ""
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    ignoreAnnotated: ['Other']\n", src, R_EMPTY_FUNCTION_BLOCK) == "4;"
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    ignoreFunction: ['p.A.f']\n", src, R_EMPTY_FUNCTION_BLOCK) == ""
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    ignoreFunction: ['g']\n", src, R_EMPTY_FUNCTION_BLOCK) == "4;"
+    }
+}
+
+test "suppression: ids, aliases, sets, file and element" {
+    provide { Ktp } {
+        for id in ["EmptyFunctionBlock", "empty-blocks", "empty-blocks:EmptyFunctionBlock", "detekt.EmptyFunctionBlock", "ALL"] {
+            assert lines("@Suppress(\"$id\")\n$EMPTY_FUN", R_EMPTY_FUNCTION_BLOCK) == ""
+            assert lines("@file:Suppress(\"$id\")\n$EMPTY_FUN", R_EMPTY_FUNCTION_BLOCK) == ""
+        }
+        // Only the first Suppress of an element counts.
+        assert lines("@Suppress(\"X\") @Suppress(\"EmptyFunctionBlock\") fun f() {}\n", R_EMPTY_FUNCTION_BLOCK) == "1;"
+        assert lines_with("empty-blocks:\n  EmptyFunctionBlock:\n    aliases: ['Nothing']\n", "@Suppress(\"Nothing\")\n$EMPTY_FUN", R_EMPTY_FUNCTION_BLOCK) == ""
+    }
+}
+
+test "baseline ids and filtering" {
+    provide { Ktp } {
+        let src = "package p\nclass A<T> : B(), C {\n    private fun  f(a: Int,\n        b: Int): Unit {}\n}\n"
+        let only = "style:\n  active: false\n"
+        let run = run_with(only, true, Set.new<str>())
+        let found = findings_in(run, src, "/r/p/A.kt")
+        assert found.len() == 1
+        assert found[0].id == "EmptyFunctionBlock:A.kt$$A$${}"
+        assert found[0].column == 23
+        let ids = baseline_ids("<SmellBaseline><ManuallySuppressedIssues/><CurrentIssues><ID>EmptyFunctionBlock:A.kt$$A$${}</ID><ID>a &lt; &amp; &#65;</ID></CurrentIssues></SmellBaseline>")
+        assert ids.contains_str("a < & A")
+        assert findings_in(run_with(only, true, move ids), src, "/r/p/A.kt").is_empty()
+    }
+}
+
+test "columns count UTF-16 units" {
+    provide { Ktp } {
+        let found = findings_in(run_with("", false, Set.new<str>()), "var s = \"é😀\"; fun f() {}\n", "/p/A.kt")
+        assert found.len() == 1
+        assert found[0].column == 24
+    }
+}
+
+test "config: without defaults only what the config turns on runs, with no default excludes" {
+    let only = default_settings()
+    only.drop_defaults()
+    only.apply("t.yml", "style:\n  MagicNumber:\n    active: true\n") catch { _ => { assert false } }
+    assert only.conf.common[R_MAGIC_NUMBER.to_u64()].active
+    assert only.conf.common[R_MAGIC_NUMBER.to_u64()].excludes.is_empty()
+    assert !only.conf.common[R_MAX_LINE_LENGTH.to_u64()].active
+}

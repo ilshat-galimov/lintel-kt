@@ -1,0 +1,543 @@
+namespace bloodlint
+
+// Rules of the potential-bugs and performance sets. List every ported rule in `bug_implemented`.
+
+fn bug_implemented(mut out: Vec<u8>) {
+    out.push(R_EQUALS_ALWAYS_RETURNS_TRUE_OR_FALSE)
+    out.push(R_EQUALS_WITH_HASH_CODE_EXIST)
+    out.push(R_EXPLICIT_GARBAGE_COLLECTION_CALL)
+    out.push(R_FOR_EACH_ON_RANGE)
+    out.push(R_IMPLICIT_DEFAULT_LOCALE)
+    out.push(R_INVALID_RANGE)
+    out.push(R_ITERATOR_HAS_NEXT_CALLS_NEXT_METHOD)
+    out.push(R_ITERATOR_NOT_THROWING_NO_SUCH_ELEMENT_EXCEPTION)
+    out.push(R_SPREAD_OPERATOR)
+    out.push(R_UNNECESSARY_TEMPORARY_INSTANTIATION)
+    out.push(R_USELESS_POSTFIX_EXPRESSION)
+    out.push(R_WRONG_EQUALS_TYPE_PARAMETER)
+}
+
+fn bug_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    let t = f.t
+    // Rules whose visitor does not call `super` skip what is nested in what they visited.
+    let function_end: u64 = 0
+    let wrong_end: u64 = 0
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if is_function(k) {
+            if i >= function_end {
+                function_end = t.next(i)
+                equals_always_returns(run, f, mut out, i)
+            }
+            if i >= wrong_end {
+                wrong_end = t.next(i)
+                wrong_equals_type_parameter(run, f, mut out, i)
+            }
+        } else if is_classlike(k) {
+            if t.is_interface(i) && i >= wrong_end { wrong_end = t.next(i) }
+            iterator_rules(run, f, mut out, i)
+        } else if k == K_CALL {
+            for_each_on_range(run, f, mut out, i)
+            implicit_default_locale(run, f, mut out, i)
+        } else if k == K_VALUE_ARGUMENTS {
+            spread_operator(run, f, mut out, i)
+        } else if k == K_RANGE_EXPRESSION || k == K_INFIX_EXPRESSION {
+            invalid_range(run, f, mut out, i)
+        }
+    }
+    equals_with_hash_code(run, f, mut out)
+    calls_without_super(run, f, mut out)
+    useless_postfix(run, f, mut out)
+}
+
+// ---- equals and hashCode
+
+fn Tree.value_parameter_count(t: Tree, function: u64) -> u64 {
+    let list = t.child(function, K_PARAMS)
+    if list == NONE { 0 } else { t.parameters(list).len() }
+}
+
+/// `hasCorrectEqualsParameter`: the one parameter is written as `Any?`.
+fn Tree.has_any_parameter(t: Tree, function: u64) -> bool {
+    let list = t.child(function, K_PARAMS)
+    if list == NONE { return false }
+    let params = t.parameters(list)
+    if params.len() != 1 { return false }
+    let colon = t.child(params[0], T_COLON)
+    if colon == NONE { return false }
+    let ty = t.sibling(colon)
+    ty != NONE && (t.text_is(ty, "Any?") || t.text_is(ty, "kotlin.Any?"))
+}
+
+fn Tree.is_equals_function(t: Tree, function: u64) -> bool {
+    t.name(function) == "equals" && t.is_override(function) && t.has_any_parameter(function) &&
+        t.child(function, K_RECEIVER_TYPE) == NONE
+}
+
+fn Tree.is_hash_code_function(t: Tree, function: u64) -> bool {
+    t.name(function) == "hashCode" && t.is_override(function) && t.value_parameter_count(function) == 0 &&
+        t.child(function, K_RECEIVER_TYPE) == NONE
+}
+
+/// The `return` that `node` is, directly or behind annotations, or NONE.
+fn Tree.direct_return(t: Tree, node: u64) -> u64 {
+    let annotated = t.kind(node) == K_ANNOTATED_EXPRESSION ||
+        t.kind(node) == K_PREFIX_EXPRESSION && t.kind(node + 1) == K_ANNOTATION
+    let n = if annotated { t.last_child(node) } else { node }
+    if n != NONE && t.is_return(n) { n } else { NONE }
+}
+
+fn Tree.returns_boolean_constant(t: Tree, function: u64) -> bool {
+    let body = t.body_of(function)
+    if body == NONE { return false }
+    if t.kind(body) == K_BOOLEAN_LITERAL { return true }
+    let holder = body
+    if t.is_block_body(body) { holder = t.child(body, K_STATEMENTS) }
+    if holder == NONE { return false }
+    let direct: u64 = 0
+    let first = NONE
+    let c = holder + 1
+    while c < t.next(holder) {
+        let jump = t.direct_return(c)
+        if jump != NONE {
+            if direct == 0 { first = t.returned(jump) }
+            direct += 1
+        }
+        c = t.next(c)
+    }
+    if first == NONE || t.kind(first) != K_BOOLEAN_LITERAL { return false }
+    let total: u64 = 0
+    let same = true
+    let value_text = t.text(first)
+    for i in body..t.next(body) {
+        if !t.is_return(i) { continue }
+        total += 1
+        let value = t.returned(i)
+        if value == NONE || !t.text_is(value, value_text) { same = false }
+    }
+    total == direct || same
+}
+
+fn equals_always_returns(run: Run, f: File, mut out: Vec<Finding>, function: u64) {
+    if !f.enabled(R_EQUALS_ALWAYS_RETURNS_TRUE_OR_FALSE) { return }
+    let t = f.t
+    if !t.is_equals_function(function) || !t.returns_boolean_constant(function) { return }
+    report_decl(run, f, mut out, R_EQUALS_ALWAYS_RETURNS_TRUE_OR_FALSE, function,
+        "This equals function always returns the same result regardless of the input parameters.")
+}
+
+fn wrong_equals_type_parameter(run: Run, f: File, mut out: Vec<Finding>, function: u64) {
+    if !f.enabled(R_WRONG_EQUALS_TYPE_PARAMETER) { return }
+    let t = f.t
+    if t.name(function) != "equals" || t.is_top_level(function) { return }
+    if t.value_parameter_count(function) != 1 || t.has_any_parameter(function) { return }
+    report_decl(run, f, mut out, R_WRONG_EQUALS_TYPE_PARAMETER, function,
+        "equals() methods should only take one parameter of type Any?.")
+}
+
+/// Data classes and function bodies are not looked into.
+fn equals_with_hash_code(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_EQUALS_WITH_HASH_CODE_EXIST) { return }
+    let t = f.t
+    // The open classes, innermost last, and which of the two functions each has.
+    let open: Vec<u64> = Vec.new<u64>()
+    let found: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0
+    while i <= t.n {
+        while !open.is_empty() && i >= t.next(open[open.len() - 1]) {
+            let node = open[open.len() - 1]
+            let flags = found[found.len() - 1]
+            open.truncate(open.len() - 1)
+            found.truncate(found.len() - 1)
+            if flags == 1 || flags == 2 {
+                report_decl(run, f, mut out, R_EQUALS_WITH_HASH_CODE_EXIST, node,
+                    "A class should always override hashCode when overriding equals and the other way around.")
+            }
+        }
+        if i == t.n { break }
+        let k = t.kind(i)
+        if is_classlike(k) {
+            if k == K_CLASS && t.has_modifier(i, "data") {
+                i = t.next(i)
+                continue
+            }
+            open.push(i)
+            found.push(0u64)
+        } else if is_function(k) {
+            if !found.is_empty() && !t.is_top_level(i) {
+                let at = found.len() - 1
+                let flags = found[at]
+                if t.is_equals_function(i) && flags & 1 == 0 { flags += 1 }
+                if t.is_hash_code_function(i) && flags & 2 == 0 { flags += 2 }
+                found[at] = flags
+            }
+            i = t.next(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+// ---- iterators
+
+/// Does `getSuperNames()` contain `Iterator`?
+fn Tree.is_iterator(t: Tree, node: u64) -> bool {
+    let c = node + 1
+    while c < t.next(node) {
+        if t.kind(c) == K_DELEGATION_SPECIFIER {
+            let entry = c + 1
+            if t.kind(entry) == K_CTOR_INVOCATION || t.kind(entry) == K_EXPLICIT_DELEGATION {
+                entry = t.child(entry, K_USER_TYPE)
+            }
+            if entry != NONE && t.kind(entry) == K_USER_TYPE {
+                let name = t.referenced_name(entry)
+                if name == "Iterator" || t.is_alias_of(name, "Iterator") { return true }
+            }
+        }
+        c = t.next(c)
+    }
+    false
+}
+
+/// Is `alias` the import alias of something whose simple name is `target`?
+fn Tree.is_alias_of(t: Tree, alias: str, target: str) -> bool {
+    let list = t.child(0, K_IMPORT_LIST)
+    if list == NONE { return false }
+    let c = list + 1
+    while c < t.next(list) {
+        if t.kind(c) == K_IMPORT_HEADER {
+            let id = t.child(c, K_IDENTIFIER)
+            let renamed = t.child(c, K_IMPORT_ALIAS)
+            if id != NONE && renamed != NONE && t.text(t.next(renamed) - 1) == alias && last_segment(t.text(id)) == target {
+                return true
+            }
+        }
+        c = t.next(c)
+    }
+    false
+}
+
+/// The first function called `name` in the class body of `node`, or NONE.
+fn Tree.member_function(t: Tree, node: u64, name: str) -> u64 {
+    let body = t.class_body(node)
+    if body == NONE { return NONE }
+    let c = body + 1
+    while c < t.next(body) {
+        if t.kind(c) == K_FUN && t.name(c) == name { return c }
+        c = t.next(c)
+    }
+    NONE
+}
+
+fn iterator_rules(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    let has_next = f.enabled(R_ITERATOR_HAS_NEXT_CALLS_NEXT_METHOD)
+    let throwing = f.enabled(R_ITERATOR_NOT_THROWING_NO_SUCH_ELEMENT_EXCEPTION)
+    let t = f.t
+    if !has_next && !throwing || !t.is_iterator(node) { return }
+    let method = t.member_function(node, "hasNext")
+    if has_next && method != NONE {
+        for i in method..t.next(method) {
+            if t.kind(i) != K_CALL { continue }
+            let name = t.call_name(i)
+            if name != NONE && t.text_is(name, "next") {
+                report_decl(run, f, mut out, R_ITERATOR_HAS_NEXT_CALLS_NEXT_METHOD, node,
+                    "Calling hasNext() on an Iterator should have no side-effects. Calling next() is a side effect.")
+                break
+            }
+        }
+    }
+    method = t.member_function(node, "next")
+    if throwing && method != NONE {
+        for i in method..t.next(method) {
+            if t.kind(i) != T_THROW { continue }
+            let value = t.thrown(t.parent(i))
+            if value != NONE && t.kind(value) == K_CALL && t.kind(value + 1) == K_SIMPLE_ID &&
+                t.text_is(value + 1, "NoSuchElementException") { return }
+        }
+        report_decl(run, f, mut out, R_ITERATOR_NOT_THROWING_NO_SUCH_ELEMENT_EXCEPTION, node,
+            "This implementation of Iterator does not correctly implement the next() method as it doesn't throw a NoSuchElementException when no elements remain in the Iterator.")
+    }
+}
+
+// ---- calls
+
+/// ExplicitGarbageCollectionCall and UnnecessaryTemporaryInstantiation do not look inside a call.
+fn calls_without_super(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_EXPLICIT_GARBAGE_COLLECTION_CALL) && !f.enabled(R_UNNECESSARY_TEMPORARY_INSTANTIATION) { return }
+    let t = f.t
+    let i: u64 = 0
+    while i < t.n {
+        if t.kind(i) == K_CALL {
+            explicit_garbage_collection(run, f, mut out, i)
+            temporary_instantiation(run, f, mut out, i)
+            i = t.after_call(i)
+            continue
+        }
+        i = t.after_receiver(i)
+    }
+}
+
+fn explicit_garbage_collection(run: Run, f: File, mut out: Vec<Finding>, call: u64) {
+    if !f.enabled(R_EXPLICIT_GARBAGE_COLLECTION_CALL) { return }
+    let t = f.t
+    let name = t.selector_name(call)
+    if name == NONE || !t.text_is(name, "gc") && !t.text_is(name, "runFinalization") { return }
+    let receiver = t.call_receiver(call)
+    if !t.text_is(receiver, "System") && !t.text_is(receiver, "Runtime.getRuntime()") { return }
+    report_call(run, f, mut out, R_EXPLICIT_GARBAGE_COLLECTION_CALL, call,
+        "An explicit call to the Garbage Collector as in ${t.text(receiver)} should not be made.")
+}
+
+/// `Integer(x).toString()`: the call is directly followed by `.toString()`.
+fn temporary_instantiation(run: Run, f: File, mut out: Vec<Finding>, call: u64) {
+    if !f.enabled(R_UNNECESSARY_TEMPORARY_INSTANTIATION) { return }
+    let t = f.t
+    let callee = call + 1
+    if t.kind(callee) != K_SIMPLE_ID { return }
+    let wrapper = t.text_is(callee, "Boolean") || t.text_is(callee, "Byte") || t.text_is(callee, "Short") ||
+        t.text_is(callee, "Integer") || t.text_is(callee, "Long") || t.text_is(callee, "Float") || t.text_is(callee, "Double")
+    if !wrapper { return }
+    let nav = t.parent(call)
+    if t.kind(nav) != K_NAVIGATION || call != nav + 1 { return }
+    let suffix = t.sibling(call)
+    if suffix == NONE || t.start(suffix) != t.end(call) { return }
+    let selector = t.child(suffix, K_SIMPLE_ID)
+    if selector == NONE || !t.text_is(selector, "toString") || t.start(selector) > t.start(suffix) + 2 { return }
+    let outer = t.parent(nav)
+    if t.kind(outer) != K_CALL || t.end(outer) != t.end(selector) + 2 || t.src[t.end(selector)] != 40u8 { return }
+    report_call(run, f, mut out, R_UNNECESSARY_TEMPORARY_INSTANTIATION, call,
+        "Avoid temporary objects when converting primitive types to `String`.")
+}
+
+/// Removes parentheses, annotations and labels.
+fn Tree.deparenthesized(t: Tree, node: u64) -> u64 {
+    let n = node
+    while n != NONE {
+        let k = t.kind(n)
+        if k == K_PARENTHESIZED_EXPRESSION {
+            n = t.sibling(t.first_child(n))
+        } else if k == K_ANNOTATED_EXPRESSION ||
+            k == K_PREFIX_EXPRESSION && (t.kind(n + 1) == K_LABEL || t.kind(n + 1) == K_ANNOTATION) {
+            n = t.last_child(n)
+        } else {
+            break
+        }
+    }
+    n
+}
+
+fn Tree.is_range_name(t: Tree, i: u64) -> bool {
+    t.text_is(i, "..") || t.text_is(i, "rangeTo") || t.text_is(i, "downTo") || t.text_is(i, "until") || t.text_is(i, "..<")
+}
+
+/// Is there a range operator at `node` or down its chain of receivers?
+fn Tree.is_range_chain(t: Tree, node: u64) -> bool {
+    let n = node
+    while n != NONE {
+        if t.is_psi_binary(n) {
+            let left = t.first_child(n)
+            let op = t.sibling(left)
+            if op != NONE && t.is_range_name(op) { return true }
+            n = t.deparenthesized(left)
+        } else if t.kind(n) == K_NAVIGATION && t.is_dot_navigation(n) {
+            n = t.deparenthesized(n + 1)
+        } else if t.kind(n) == K_CALL && t.kind(n + 1) == K_NAVIGATION && t.is_dot_navigation(n + 1) {
+            let name = t.call_name(n)
+            if name != NONE && t.is_range_name(name) { return true }
+            n = t.deparenthesized(n + 2)
+        } else {
+            break
+        }
+    }
+    false
+}
+
+fn for_each_on_range(run: Run, f: File, mut out: Vec<Finding>, call: u64) {
+    if !f.enabled(R_FOR_EACH_ON_RANGE) { return }
+    let t = f.t
+    let name = t.selector_name(call)
+    if name == NONE || !t.text_is(name, "forEach") { return }
+    let receiver = t.deparenthesized(t.call_receiver(call))
+    if receiver == NONE || !t.is_range_chain(receiver) { return }
+    let message = "Using the forEach method on ranges has a heavy performance cost. Prefer using simple for loops."
+    report(run, f, mut out, R_FOR_EACH_ON_RANGE, receiver, message)
+}
+
+fn implicit_default_locale(run: Run, f: File, mut out: Vec<Finding>, call: u64) {
+    if !f.enabled(R_IMPLICIT_DEFAULT_LOCALE) { return }
+    let t = f.t
+    let name = t.selector_name(call)
+    if name == NONE || !t.text_is(name, "format") || !t.text_is(t.call_receiver(call), "String") { return }
+    let args = t.value_arguments(call)
+    if args.is_empty() { return }
+    let value = t.first_child(args[0])
+    if value == NONE { return }
+    if t.kind(value) == K_SPREAD_EXPRESSION { value = t.last_child(value) }
+    if t.kind(value) != K_STRING { return }
+    report(run, f, mut out, R_IMPLICIT_DEFAULT_LOCALE, call,
+        "${std.text.replace(t.text(call), "\r\n", "\n")} uses implicitly default locale for string formatting.")
+}
+
+/// Is `name` a `vararg` parameter of the function around `node`?
+fn Tree.is_vararg_of_function(t: Tree, node: u64, value: u64) -> bool {
+    let function = t.enclosing_function(node)
+    if function == NONE { return false }
+    let list = t.child(function, K_PARAMS)
+    if list == NONE { return false }
+    for param in t.parameters(list) {
+        let m = t.prev_sibling(param)
+        if m != NONE && t.kind(m) == K_PARAM_MODIFIERS && t.text(m).contains("vararg") && t.text(value) == t.name(param) {
+            return true
+        }
+    }
+    false
+}
+
+fn spread_operator(run: Run, f: File, mut out: Vec<Finding>, list: u64) {
+    if !f.enabled(R_SPREAD_OPERATOR) { return }
+    let t = f.t
+    let c = list + 1
+    while c < t.next(list) {
+        if t.kind(c) == K_VALUE_ARGUMENT {
+            let spread = t.child(c, K_SPREAD_EXPRESSION)
+            if spread != NONE && !t.is_vararg_of_function(list, t.last_child(spread)) {
+                report(run, f, mut out, R_SPREAD_OPERATOR, list,
+                    "In most cases using a spread operator causes a full copy of the array to be created before calling a method. This may result in a performance penalty.")
+            }
+        }
+        c = t.next(c)
+    }
+}
+
+// ---- ranges
+
+/// The value of an integer literal that Kotlin's `toIntOrNull` accepts.
+fn Tree.int_value(t: Tree, i: u64) -> Option<u64> {
+    if i == NONE || t.kind(i) != K_INTEGER_LITERAL { return .None }
+    let value: u64 = 0
+    for at in t.start(i)..t.end(i) {
+        let b = t.src[at]
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10 + (b - 48u8).to_u64()
+        if value > 2147483647 { return .None }
+    }
+    .Some(value)
+}
+
+fn invalid_range(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    if !f.enabled(R_INVALID_RANGE) { return }
+    let t = f.t
+    let left = t.first_child(node)
+    let op = t.sibling(left)
+    if op == NONE { return }
+    let .Some(lower) = t.int_value(left) else { return }
+    let .Some(upper) = t.int_value(t.sibling(op)) else { return }
+    let invalid = t.text_is(op, "..") && lower > upper || t.text_is(op, "downTo") && lower < upper ||
+        (t.text_is(op, "until") || t.text_is(op, "..<")) && lower >= upper
+    if !invalid { return }
+    report(run, f, mut out, R_INVALID_RANGE, node, "This loop will never be executed due to its expression.")
+}
+
+// ---- UselessPostfixExpression
+
+/// Is `i` an `x++` or `x--`?
+fn Tree.is_increment(t: Tree, i: u64) -> bool {
+    if i == NONE || t.kind(i) != K_POSTFIX_EXPRESSION { return false }
+    let op = t.last_child(i)
+    t.kind(op) == T_INC || t.kind(op) == T_DEC
+}
+
+/// The `x++` and `x--` that are direct children of the PSI expression `node`.
+fn Tree.increment_children(t: Tree, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let k = t.kind(node)
+    // Branches, arguments and indices sit in container nodes.
+    if k == K_IF || k == K_TRY_EXPRESSION { return out }
+    let holder = node
+    if k == K_CALL {
+        holder = if t.kind(node + 1) == K_NAVIGATION { node + 1 } else { node }
+    }
+    if k == K_WHEN_EXPRESSION { holder = t.child(node, K_WHEN_SUBJECT) }
+    if holder == NONE { return out }
+    let c = holder + 1
+    while c < t.next(holder) {
+        if t.is_increment(c) { out.push(c) }
+        if k == K_INDEXING_EXPRESSION { break }
+        c = t.next(c)
+    }
+    out
+}
+
+/// The names of the properties of a class: in its body and in its primary constructor.
+fn Tree.property_names(t: Tree, node: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let body = t.class_body(node)
+    if body != NONE {
+        let c = body + 1
+        while c < t.next(body) {
+            if t.is_property(c) { out.push(t.name(c)) }
+            c = t.next(c)
+        }
+    }
+    let constructor = t.child(node, K_PRIMARY_CTOR)
+    if constructor != NONE {
+        for param in t.parameters(constructor) {
+            if t.child(param, K_BINDING_PATTERN_KIND) != NONE { out.push(t.name(param)) }
+        }
+    }
+    out
+}
+
+fn report_postfix(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    report(run, f, mut out, R_USELESS_POSTFIX_EXPRESSION, node,
+        "The result of the postfix expression: ${f.t.text(node)} will not be used and is therefore useless.")
+}
+
+/// Is the returned `x++` of no effect: a local `x`, or outside a function not a property?
+fn Tree.is_useless_return(t: Tree, postfix: u64, properties: Vec<str>) -> bool {
+    let name = t.text(t.first_child(postfix))
+    let function = t.enclosing_function(postfix)
+    if function == NONE {
+        for p in properties { if p == name { return false } }
+        return true
+    }
+    for i in function..t.next(function) { if t.is_property(i) && t.name(i) == name { return true } }
+    false
+}
+
+/// Neither a return nor a binary expression is searched any further.
+fn useless_postfix(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_USELESS_POSTFIX_EXPRESSION) { return }
+    let t = f.t
+    // Set by each class and never restored.
+    let properties: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < t.n {
+        let k = t.kind(i)
+        if is_class_node(k) {
+            properties = t.property_names(i)
+        } else if t.is_return(i) {
+            let value = t.returned(i)
+            if value != NONE {
+                if t.is_increment(value) && t.is_useless_return(value, properties) { report_postfix(run, f, mut out, value) }
+                for child in t.increment_children(value) { report_postfix(run, f, mut out, child) }
+            }
+            i = t.next(i)
+            continue
+        } else if t.is_psi_binary(i) {
+            let left = t.first_child(i)
+            let op = t.sibling(left)
+            let right = if op == NONE { NONE } else { t.sibling(op) }
+            if right != NONE {
+                let targets = t.increment_children(right)
+                if t.is_increment(right) { targets.push(right) }
+                for target in targets {
+                    if t.text(t.first_child(target)) == t.text(left) { report_postfix(run, f, mut out, target) }
+                }
+            }
+            i = t.next(i)
+            continue
+        }
+        i += 1
+    }
+}

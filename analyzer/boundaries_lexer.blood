@@ -1,0 +1,202 @@
+namespace bloodlint
+
+// One lexer for Java and Kotlin. Comments give no tokens and a string gives one; the code of a
+// Kotlin template follows its string, wrapped in braces.
+
+const BD_ID: u8 = 1
+/// A backticked name: never a keyword. The token spans the name only.
+const BD_QUOTED: u8 = 2
+const BD_LITERAL: u8 = 3
+const BD_PUNCT: u8 = 4
+
+@derive(Copy)
+struct BdToken { kind: u8, from: u64, to: u64, line: u64 }
+
+struct BdSource {
+    text: str,
+    kotlin: bool,
+    tokens: Vec<BdToken>,
+    at: u64,
+    line: u64,
+}
+
+fn bd_id_start(b: u8, kotlin: bool) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128u8 || (b == '$' && !kotlin)
+}
+
+fn bd_id_part(b: u8, kotlin: bool) -> bool { bd_id_start(b, kotlin) || (b >= '0' && b <= '9') }
+
+fn BdSource.peek(s: BdSource, ahead: u64) -> u8 {
+    if s.at + ahead < s.text.len() { s.text.byte(s.at + ahead) } else { 0u8 }
+}
+
+/// Moves one byte, counting lines.
+fn BdSource.step(mut s: BdSource) {
+    if s.peek(0) == '\n' { s.line += 1 }
+    s.at += 1
+}
+
+fn BdSource.emit(mut s: BdSource, kind: u8, from: u64, to: u64, line: u64) {
+    s.tokens.push(BdToken { kind, from, to, line })
+}
+
+fn BdSource.line_comment(mut s: BdSource) {
+    while s.at < s.text.len() && s.peek(0) != '\n' { s.at += 1 }
+}
+
+/// Kotlin block comments nest, Java ones do not.
+fn BdSource.block_comment(mut s: BdSource) {
+    s.at += 2
+    let depth: u64 = 1
+    while s.at < s.text.len() && depth > 0 {
+        if s.peek(0) == '*' && s.peek(1) == '/' {
+            depth -= 1
+            s.at += 2
+        } else if s.kotlin && s.peek(0) == '/' && s.peek(1) == '*' {
+            depth += 1
+            s.at += 2
+        } else {
+            s.step()
+        }
+    }
+}
+
+fn BdSource.char_literal(mut s: BdSource) {
+    let from = s.at
+    s.at += 1
+    while s.at < s.text.len() && s.peek(0) != '\'' && s.peek(0) != '\n' {
+        if s.peek(0) == '\\' { s.at += 1 }
+        s.at += 1
+    }
+    s.at += 1
+    s.emit(BD_LITERAL, from, if s.at > s.text.len() { s.text.len() } else { s.at }, s.line)
+}
+
+/// A quoted string, a Kotlin raw string or a Java text block.
+fn BdSource.string(mut s: BdSource) {
+    let triple = s.peek(1) == '"' && s.peek(2) == '"'
+    let raw = triple && s.kotlin
+    s.emit(BD_LITERAL, s.at, s.at + 1, s.line)
+    s.at += if triple { 3u64 } else { 1u64 }
+    while s.at < s.text.len() {
+        let b = s.peek(0)
+        if b == '\\' && !raw {
+            s.step()
+            s.step()
+        } else if b == '"' {
+            if !triple {
+                s.at += 1
+                return
+            }
+            let quotes: u64 = 0
+            while s.peek(0) == '"' {
+                quotes += 1
+                s.at += 1
+            }
+            if quotes >= 3 { return }
+        } else if b == '\n' && !triple {
+            return
+        } else if b == '$' && s.kotlin && s.peek(1) == '{' {
+            s.emit(BD_PUNCT, s.at + 1, s.at + 2, s.line)
+            s.at += 2
+            s.code(true)
+        } else if b == '$' && s.kotlin && (bd_id_start(s.peek(1), true) || s.peek(1) == '`') {
+            // The `$` and the end of the name stand in for the braces.
+            s.emit(BD_PUNCT, s.at, s.at + 1, s.line)
+            s.at += 1
+            s.name_or_quoted()
+            s.emit(BD_PUNCT, s.at, s.at, s.line)
+        } else {
+            s.step()
+        }
+    }
+}
+
+fn BdSource.name_or_quoted(mut s: BdSource) {
+    if s.peek(0) == '`' {
+        s.at += 1
+        let from = s.at
+        while s.at < s.text.len() && s.peek(0) != '`' && s.peek(0) != '\n' { s.at += 1 }
+        s.emit(BD_QUOTED, from, s.at, s.line)
+        if s.peek(0) == '`' { s.at += 1 }
+    } else {
+        let from = s.at
+        while s.at < s.text.len() && bd_id_part(s.peek(0), s.kotlin) { s.at += 1 }
+        s.emit(BD_ID, from, s.at, s.line)
+    }
+}
+
+/// Bytes of the operator at `at`; only the ones the parser has to tell apart are joined.
+fn BdSource.operator_length(s: BdSource) -> u64 {
+    let a = s.peek(0)
+    let b = s.peek(1)
+    if a == '.' && b == '.' { return if s.peek(2) == '.' || s.peek(2) == '<' { 3u64 } else { 2u64 } }
+    if (a == '-' && b == '>') || (a == ':' && b == ':') || (a == '?' && b == '.') { return 2 }
+    if b == '=' && (a == '=' || a == '!' || a == '<' || a == '+' || a == '-' || a == '*' || a == '/') { return 2 }
+    1
+}
+
+/// Lexes code to the end of the text, or with `template` to the `}` that closes it.
+fn BdSource.code(mut s: BdSource, template: bool) {
+    let depth: u64 = 0
+    while s.at < s.text.len() {
+        let b = s.peek(0)
+        if b <= 32u8 {
+            s.step()
+        } else if b == '/' && s.peek(1) == '/' {
+            s.line_comment()
+        } else if b == '/' && s.peek(1) == '*' {
+            s.block_comment()
+        } else if b == '"' {
+            s.string()
+        } else if b == '\'' {
+            s.char_literal()
+        } else if b == '`' || bd_id_start(b, s.kotlin) {
+            s.name_or_quoted()
+        } else if b >= '0' && b <= '9' {
+            let from = s.at
+            while bd_id_part(s.peek(0), true) || (s.peek(0) == '.' && s.peek(1) >= '0' && s.peek(1) <= '9') { s.at += 1 }
+            s.emit(BD_LITERAL, from, s.at, s.line)
+        } else {
+            if b == '{' { depth += 1 }
+            if b == '}' {
+                if template && depth == 0 {
+                    s.emit(BD_PUNCT, s.at, s.at + 1, s.line)
+                    s.at += 1
+                    return
+                }
+                if depth > 0 { depth -= 1 }
+            }
+            let length = s.operator_length()
+            s.emit(BD_PUNCT, s.at, s.at + length, s.line)
+            s.at += length
+        }
+    }
+}
+
+fn bd_lex(move text: str, kotlin: bool) -> BdSource {
+    let start: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let s = BdSource { text, kotlin, tokens: Vec.new<BdToken>(), at: start, line: 1 }
+    s.code(false)
+    s
+}
+
+fn BdSource.len(s: BdSource) -> u64 { s.tokens.len() }
+
+/// The token's text; "" past either end.
+fn BdSource.word(s: BdSource, i: u64) -> str {
+    if i >= s.tokens.len() { return "" }
+    let t = s.tokens[i]
+    s.text[t.from..t.to].clone()
+}
+
+/// Whether token `i` is the operator or keyword `word`. Backticked names and literals never are.
+fn BdSource.is(s: BdSource, i: u64, word: str) -> bool {
+    if i >= s.tokens.len() { return false }
+    let t = s.tokens[i]
+    (t.kind == BD_ID || t.kind == BD_PUNCT) && t.to - t.from == word.len() && s.text[t.from..t.to] == word
+}
+
+fn BdSource.is_name(s: BdSource, i: u64) -> bool {
+    i < s.tokens.len() && (s.tokens[i].kind == BD_ID || s.tokens[i].kind == BD_QUOTED)
+}

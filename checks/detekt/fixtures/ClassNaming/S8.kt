@@ -1,0 +1,2 @@
+@Suppress("ClassName")
+class namingConventions {}

@@ -1,0 +1,49 @@
+namespace bloodlint
+
+/// The tokens' texts joined by blanks; literals are `_`.
+fn bd_words(src: str, kotlin: bool) -> str {
+    let s = bd_lex(src.clone(), kotlin)
+    let out = ""
+    for i in 0..s.len() {
+        if !out.is_empty() { out.push(" ") }
+        if s.tokens[i].kind == BD_LITERAL { out.push("_") } else { out.push(s.word(i)) }
+    }
+    out
+}
+
+test "boundaries lexer: Kotlin comments nest, Java comments do not" {
+    assert bd_words("a /* x /* y */ z */ b // c\nd", true) == "a b d"
+    assert bd_words("a /* x /* y */ z */ b", false) == "a z * / b"
+    assert bd_words("/** KDoc [Foo] /* n */ */ a", true) == "a"
+}
+
+test "boundaries lexer: Kotlin raw strings have no escapes" {
+    assert bd_words("x = \"\"\" a \" \\ // b \"\"\"\" + y", true) == "x = _ + y"
+    assert bd_words("\"\"\"\n $${Foo.x} \"\"\" z", true) == "_ { Foo . x } z"
+}
+
+test "boundaries lexer: templates with nested strings and braces" {
+    assert bd_words("\"a $${f { \"{ $$y }\" }} b\" z", true) == "_ { f { _ $$ y  } } z"
+    assert bd_words("\"$${ if (c == '\"') \"a{\" else \"}\" }\" z", true) == "_ { if ( c == _ ) _ else _ } z"
+    assert bd_words("\"$$name.length \\$${no} $$`q r`\" z", true) == "_ $$ name  $$ q r  z"
+    assert bd_words("\"$${Foo} $$y\" z", false) == "_ z"
+}
+
+test "boundaries lexer: Java text blocks have escapes and no templates" {
+    assert bd_words("s = \"\"\"\n  \\\"\"\" $${no} \" \n  \"\"\"; T", false) == "s = _ ; T"
+}
+
+test "boundaries lexer: char literals with quotes and braces" {
+    assert bd_words("a('\"', '{', '\\'', '\\\\') b", true) == "a ( _ , _ , _ , _ ) b"
+    assert bd_words("c == '}' ; d", false) == "c == _ ; d"
+}
+
+test "boundaries lexer: backticks, numbers, operators and lines" {
+    assert bd_words("fun `a b`() = 1.toString()..<2.5", true) == "fun a b ( ) = _ . toString ( ) ..< _"
+    assert bd_words("a?.b::c -> d != e", true) == "a ?. b :: c -> d != e"
+    let s = bd_lex("\u{FEFF}a /*\n*/ \"\"\"\n\n\"\"\" b", true)
+    assert s.len() == 3
+    assert s.word(0) == "a"
+    assert s.tokens[1].line == 2
+    assert s.tokens[2].line == 4
+}

@@ -1,0 +1,7 @@
+val i = Integer(1).toString()
+val j = Integer.toString(1)
+val k = Long(2).toString()
+val l = Boolean(true).toString()
+val m = java.lang.Integer(3).toString()
+val n = Integer(1).toString(2)
+val o = Integer(1).hashCode()

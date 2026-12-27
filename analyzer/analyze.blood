@@ -1,0 +1,65 @@
+namespace bloodlint
+
+// One source file through every rules file.
+
+pub struct FileResult {
+    index: u64,
+    findings: Vec<Finding>,
+    parse_errors: bool,
+    /// Line of a declaration the grammar misread, or 0.
+    misread: u64,
+    failure: str,
+}
+
+fn failed(move failure: str) -> FileResult {
+    FileResult { index: 0, findings: Vec.new<Finding>(), parse_errors: false, misread: 0, failure }
+}
+
+/// The rules each rules file ports; a new rule is listed in its own file.
+fn implemented_rules() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    complexity_implemented(mut out)
+    empty_implemented(mut out)
+    exception_implemented(mut out)
+    naming_implemented(mut out)
+    bug_implemented(mut out)
+    style_implemented(mut out)
+    style2_implemented(mut out)
+    ported_style_implemented(mut out)
+    out
+}
+
+fn run_rules(run: Run, f: File) -> Vec<Finding> {
+    let out: Vec<Finding> = Vec.new<Finding>()
+    complexity_rules(run, f, mut out)
+    empty_rules(run, f, mut out)
+    exception_rules(run, f, mut out)
+    naming_rules(run, f, mut out)
+    bug_rules(run, f, mut out)
+    style_rules(run, f, mut out)
+    style2_rules(run, f, mut out)
+    ported_style_rules(run, f, mut out)
+    out.sort_by { (a: Finding, b: Finding) -> std.Ordering =>
+        if a.line != b.line { a.line.cmp(b.line) } else if a.rule != b.rule { a.rule.cmp(b.rule) } else { a.column.cmp(b.column) }
+    }
+    out
+}
+
+/// Analyzes one source text. `path` drives the path filters and ids. No file access.
+fn analyze(run: Run, move src: Vec<u8>, path: str) -> FileResult needs { Ktp } {
+    let table = run.table.clone()
+    let .Some(t) = parse_tree(move src, table) else { return failed("cannot parse $path") }
+    let parse_errors = t.has_errors()
+    let misread = t.misread_row()
+    let f = make_file(run, move t, path)
+    FileResult { index: 0, findings: run_rules(run, f), parse_errors, misread, failure: "" }
+}
+
+fn lint_file(run: Run, path: str) -> FileResult needs { Ktp, std.sys.Fs } {
+    try {
+        let src = std.sys.Fs.read(path)?
+        analyze(run, move src, path)
+    } catch {
+        std.sys.IoError { .. } => failed("cannot read $path"),
+    }
+}

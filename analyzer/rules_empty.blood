@@ -1,0 +1,189 @@
+namespace bloodlint
+
+// The empty-blocks rule set.
+
+const EMPTY_MESSAGE: str = "This empty block of code can be removed."
+
+fn empty_implemented(mut out: Vec<u8>) {
+    for r in R_EMPTY_CATCH_BLOCK..=R_EMPTY_WHILE_BLOCK { out.push(r) }
+}
+
+fn empty_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    empty_kt_file(run, f, mut out)
+    let t = f.t
+    // `init` blocks and secondary constructors are not searched for nested ones.
+    let init_end: u64 = 0
+    let ctor_end: u64 = 0
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if is_function(k) {
+            empty_function_block(run, f, mut out, i)
+        } else if k == K_CATCH {
+            empty_catch_block(run, f, mut out, i)
+        } else if is_classlike(k) {
+            empty_class_block(run, f, mut out, i)
+        } else if k == K_PRIMARY_CTOR {
+            empty_default_constructor(run, f, mut out, i)
+        } else if k == K_DO_WHILE {
+            empty_body(run, f, mut out, R_EMPTY_DO_WHILE_BLOCK, i)
+        } else if k == K_FOR {
+            empty_body(run, f, mut out, R_EMPTY_FOR_BLOCK, i)
+        } else if k == K_WHILE {
+            empty_body(run, f, mut out, R_EMPTY_WHILE_BLOCK, i)
+        } else if k == K_IF {
+            empty_if_else(run, f, mut out, i)
+        } else if k == K_FINALLY_BLOCK {
+            empty_block(run, f, mut out, R_EMPTY_FINALLY_BLOCK, t.block_of(i))
+        } else if k == K_TRY_EXPRESSION {
+            empty_block(run, f, mut out, R_EMPTY_TRY_BLOCK, t.block_of(i))
+        } else if k == K_ANONYMOUS_INITIALIZER && i >= init_end {
+            init_end = t.next(i)
+            empty_block(run, f, mut out, R_EMPTY_INIT_BLOCK, t.block_of(i))
+        } else if k == K_SECONDARY_CTOR && i >= ctor_end {
+            ctor_end = t.next(i)
+            empty_block(run, f, mut out, R_EMPTY_SECONDARY_CONSTRUCTOR, t.block_of(i))
+        } else if k == K_WHEN_EXPRESSION {
+            if t.child(i, K_WHEN_ENTRY) == NONE {
+                report(run, f, mut out, R_EMPTY_WHEN_BLOCK, i, "This when block is empty.")
+            }
+        }
+    }
+}
+
+/// detekt's `addFindingIfBlockExprIsEmpty`: no statement and no comment inside.
+fn empty_block(run: Run, f: File, mut out: Vec<Finding>, r: u8, brace: u64) {
+    if brace == NONE || !f.t.block_is_empty(brace) || f.t.block_has_comment(brace) { return }
+    report_block(run, f, mut out, r, brace, EMPTY_MESSAGE.clone())
+}
+
+/// The block body of a loop.
+fn empty_body(run: Run, f: File, mut out: Vec<Finding>, r: u8, loop_node: u64) {
+    let body = f.t.child(loop_node, K_CONTROL_STRUCTURE_BODY)
+    if body != NONE { empty_block(run, f, mut out, r, f.t.block_of(body)) }
+}
+
+fn empty_kt_file(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_EMPTY_KT_FILE) { return }
+    for b in f.t.src { if !is_space(b) { return } }
+    report_file(run, f, mut out, R_EMPTY_KT_FILE, "The empty Kotlin file ${f.path} can be removed.")
+}
+
+fn empty_function_block(run: Run, f: File, mut out: Vec<Finding>, function: u64) {
+    if !f.enabled(R_EMPTY_FUNCTION_BLOCK) { return }
+    let t = f.t
+    let body = t.child(function, K_FUN_BODY)
+    if body == NONE { return }
+    let brace = t.block_of(body)
+    if brace == NONE || !t.block_is_empty(brace) || t.is_open(function) { return }
+    if run.conf.empty_function_block_ignore_overridden && t.is_override(function) { return }
+    // A default function of an interface; objects do not count, the nearest KtClass decides.
+    let owner = t.ancestor(function, is_class_node)
+    if owner != NONE && t.is_interface(owner) { return }
+    empty_block(run, f, mut out, R_EMPTY_FUNCTION_BLOCK, brace)
+}
+
+fn empty_catch_block(run: Run, f: File, mut out: Vec<Finding>, clause: u64) {
+    if !f.enabled(R_EMPTY_CATCH_BLOCK) { return }
+    let name = f.t.child(clause, K_SIMPLE_ID)
+    if name != NONE && run.re.empty_catch_block_allowed_exception_name_regex.matches(f.t.text(name)) { return }
+    let brace = f.t.block_of(clause)
+    if brace == NONE || !f.t.block_is_empty(brace) || f.t.block_has_comment(brace) { return }
+    report_block(run, f, mut out, R_EMPTY_CATCH_BLOCK, brace,
+        "Empty catch block detected. If the exception can be safely ignored, name the exception according to one of the exemptions as per the configuration of this rule.")
+}
+
+fn empty_class_block(run: Run, f: File, mut out: Vec<Finding>, class: u64) {
+    if !f.enabled(R_EMPTY_CLASS_BLOCK) { return }
+    let t = f.t
+    if t.kind(class) == K_OBJECT_LITERAL { return }
+    let body = t.class_body(class)
+    if body == NONE || t.has_comment_inside(body) { return }
+    let c = body + 1
+    while c < t.next(body) {
+        let k = t.kind(c)
+        if k != T_LBRACE && k != T_RBRACE && k != T_SEMI && k != T_COMMA && !t.is_comment(c) { return }
+        c = t.next(c)
+    }
+    let name = t.name(class)
+    if name.is_empty() { name = "null" }
+    report(run, f, mut out, R_EMPTY_CLASS_BLOCK, body, "The class or object $name is empty.")
+}
+
+fn empty_default_constructor(run: Run, f: File, mut out: Vec<Finding>, ctor: u64) {
+    if !f.enabled(R_EMPTY_DEFAULT_CONSTRUCTOR) { return }
+    let t = f.t
+    if t.child(ctor, K_CLASS_PARAM) != NONE || !t.annotations(ctor).is_empty() { return }
+    if t.has_modifier(ctor, "private") || t.has_modifier(ctor, "protected") || t.has_modifier(ctor, "internal") { return }
+    let class = t.parent(ctor)
+    if t.has_modifier(class, "expect") || t.has_modifier(class, "actual") { return }
+    let body = t.class_body(class)
+    if body != NONE {
+        let c = body + 1
+        while c < t.next(body) {
+            if t.kind(c) == K_SECONDARY_CTOR && t.calls_empty_this(c) { return }
+            c = t.next(c)
+        }
+    }
+    report(run, f, mut out, R_EMPTY_DEFAULT_CONSTRUCTOR, ctor, "An empty default constructor can be removed.")
+}
+
+/// Does a secondary constructor delegate to `this()`?
+fn Tree.calls_empty_this(t: Tree, ctor: u64) -> bool {
+    let call = t.child(ctor, K_CONSTRUCTOR_DELEGATION_CALL)
+    call != NONE && t.child(call, T_THIS) != NONE && t.value_arguments(call).is_empty()
+}
+
+/// Where the PSI `if` expression ends: a `;` standing for a missing branch is outside it.
+fn Tree.if_end(t: Tree, node: u64) -> u64 {
+    let end = t.start(node)
+    let c = node + 1
+    while c < t.next(node) {
+        if t.kind(c) != T_SEMI && !t.is_comment(c) { end = t.end(c) }
+        c = t.next(c)
+    }
+    end
+}
+
+/// Is the `if` followed by a `;`? Directly, or, after an empty branch, across blanks: PSI keeps
+/// the blanks before the `;` inside the `if`. The grammar keeps some of these `;` out of the tree.
+fn Tree.lone_semicolon(t: Tree, node: u64) -> bool {
+    let end = t.if_end(node)
+    let last = NONE
+    let c = node + 1
+    while c < t.next(node) {
+        if t.kind(c) != T_SEMI && !t.is_comment(c) { last = c }
+        c = t.next(c)
+    }
+    if last != NONE && (t.kind(last) == T_RPAREN || t.kind(last) == T_ELSE) {
+        while end < t.src.len() && is_space(t.src[end]) { end += 1 }
+    }
+    end < t.src.len() && t.src[end] == 59u8
+}
+
+fn empty_if_else(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    let t = f.t
+    let then = NONE
+    let other = NONE
+    let after_else = false
+    let c = node + 1
+    while c < t.next(node) {
+        if t.kind(c) == T_ELSE { after_else = true }
+        if t.kind(c) == K_CONTROL_STRUCTURE_BODY { if after_else { other = c } else { then = c } }
+        c = t.next(c)
+    }
+    if then != NONE {
+        empty_block(run, f, mut out, R_EMPTY_IF_BLOCK, t.block_of(then))
+    } else if t.lone_semicolon(node) {
+        report_if(run, f, mut out, R_EMPTY_IF_BLOCK, node, "This if block is empty and can be removed.")
+    }
+    if other != NONE {
+        empty_block(run, f, mut out, R_EMPTY_ELSE_BLOCK, t.block_of(other))
+    } else if t.lone_semicolon(node) {
+        report_if(run, f, mut out, R_EMPTY_ELSE_BLOCK, node, "This else block is empty and can be removed.")
+    }
+}
+
+/// `Entity.from(ifExpression)`: a lone `;` is not part of the PSI expression.
+fn report_if(run: Run, f: File, mut out: Vec<Finding>, r: u8, node: u64, move message: str) {
+    report_spot(run, f, mut out, r, Spot { pos: node, end: f.t.if_end(node), sig: node, elem: node }, message)
+}

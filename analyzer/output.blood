@@ -1,0 +1,117 @@
+namespace bloodlint
+
+// TSV and checkstyle XML output, and the baseline reader.
+
+/// Line 0 stands for detekt's -1.
+fn push_line(line: u64, mut out: std.bytes.Bytes) {
+    if line == 0 { out.push_str("-1") } else { out.push_u64(line) }
+}
+
+fn render_tsv(run: Run, path: str, f: Finding, mut out: std.bytes.Bytes) {
+    out.push_str(run.rules[f.rule.to_u64()].id)
+    out.push_byte(9u8)
+    out.push_str(path)
+    out.push_byte(9u8)
+    push_line(f.line, mut out)
+    out.push_byte(9u8)
+    out.push_str(f.message)
+    out.push_byte(10u8)
+}
+
+fn escape_xml(s: str, mut out: std.bytes.Bytes) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+}
+
+fn render_xml_file(run: Run, name: str, findings: Vec<Finding>, mut out: std.bytes.Bytes) {
+    out.push_str("<file name=\"")
+    escape_xml(name, mut out)
+    out.push_str("\">\n")
+    for f in findings {
+        out.push_str("\t<error line=\"")
+        push_line(f.line, mut out)
+        out.push_str("\" column=\"")
+        out.push_u64(f.column)
+        out.push_str("\" severity=\"")
+        escape_xml(run.severities[f.rule.to_u64()], mut out)
+        out.push_str("\" message=\"")
+        escape_xml(f.message.trim(), mut out)
+        out.push_str("\" source=\"detekt.")
+        out.push_str(run.rules[f.rule.to_u64()].id)
+        out.push_str("\" />\n")
+    }
+    out.push_str("</file>\n")
+}
+
+fn unescape_xml(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 38u8 {
+            out.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < s.len() && s.byte(end) != 59u8 && end - i < 10 { end += 1 }
+        let name = if end < s.len() && s.byte(end) == 59u8 { s[i + 1..end].clone() } else { "" }
+        if name == "amp" { out.push_byte(38u8) }
+        else if name == "lt" { out.push_byte(60u8) }
+        else if name == "gt" { out.push_byte(62u8) }
+        else if name == "quot" { out.push_byte(34u8) }
+        else if name == "apos" { out.push_byte(39u8) }
+        else if name.starts_with("#") && push_char_reference(name, mut out) { }
+        else {
+            out.push_byte(38u8)
+            i += 1
+            continue
+        }
+        i = end + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `#NN` or `#xHH`, pushed as UTF-8.
+fn push_char_reference(name: str, mut out: std.bytes.Bytes) -> bool {
+    let hex = name.len() > 2 && std.text.ascii_lower(name.byte(1)) == 120u8
+    let base: u32 = if hex { 16 } else { 10 }
+    let code: u32 = 0
+    let i: u64 = if hex { 2 } else { 1 }
+    if i >= name.len() { return false }
+    while i < name.len() {
+        let b = std.text.ascii_lower(name.byte(i))
+        let digit: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+            else { 99 }
+        if digit >= base || code > 0x10FFFF { return false }
+        code = code * base + digit
+        i += 1
+    }
+    let s = ""
+    s.push_scalar(code)
+    out.push_str(s)
+    true
+}
+
+/// The ids of CurrentIssues and ManuallySuppressedIssues.
+fn baseline_ids(text: str) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    let from: u64 = 0
+    while true {
+        let open = std.text.find_from(text, "<ID>", from) catch { _ => break }
+        let start = open + 4
+        let close = std.text.find_from(text, "</ID>", start) catch { _ => break }
+        let id = unescape_xml(std.text.replace(text[start..close].clone(), "\r\n", "\n"))
+        out.insert(move id)
+        from = close + 5
+    }
+    out
+}

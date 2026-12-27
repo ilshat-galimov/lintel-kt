@@ -1,0 +1,338 @@
+namespace bloodlint
+
+// Applies detekt config files over the defaults and compiles what has to be compiled once.
+
+/// Every regex valued option, compiled once per run.
+pub struct Regexes {
+    class_naming_class_pattern: regex.Matcher,
+    constructor_parameter_naming_parameter_pattern: regex.Matcher,
+    constructor_parameter_naming_private_parameter_pattern: regex.Matcher,
+    constructor_parameter_naming_exclude_class_pattern: regex.Matcher,
+    empty_catch_block_allowed_exception_name_regex: regex.Matcher,
+    enum_naming_enum_entry_pattern: regex.Matcher,
+    forbidden_comment_comments: Vec<regex.Matcher>,
+    function_naming_function_pattern: regex.Matcher,
+    function_naming_exclude_class_pattern: regex.Matcher,
+    function_only_returning_constant_excluded_functions: Vec<regex.Matcher>,
+    function_parameter_naming_parameter_pattern: regex.Matcher,
+    function_parameter_naming_exclude_class_pattern: regex.Matcher,
+    long_parameter_list_ignore_annotated_parameter: Vec<regex.Matcher>,
+    object_property_naming_constant_pattern: regex.Matcher,
+    object_property_naming_property_pattern: regex.Matcher,
+    object_property_naming_private_property_pattern: regex.Matcher,
+    package_naming_package_pattern: regex.Matcher,
+    return_count_excluded_functions: Vec<regex.Matcher>,
+    swallowed_exception_allowed_exception_name_regex: regex.Matcher,
+    too_generic_exception_caught_allowed_exception_name_regex: regex.Matcher,
+    top_level_property_naming_constant_pattern: regex.Matcher,
+    top_level_property_naming_property_pattern: regex.Matcher,
+    top_level_property_naming_private_property_pattern: regex.Matcher,
+    unused_parameter_allowed_names: regex.Matcher,
+    unused_private_member_allowed_names: regex.Matcher,
+    unused_private_property_allowed_names: regex.Matcher,
+    variable_naming_variable_pattern: regex.Matcher,
+    variable_naming_private_variable_pattern: regex.Matcher,
+    variable_naming_exclude_class_pattern: regex.Matcher,
+}
+
+pub struct ConfigError { message: str }
+
+fn compile(pattern: str) -> regex.Matcher fails { ConfigError } {
+    regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        _ => fail ConfigError { message: "invalid pattern: $pattern" },
+    }
+}
+
+fn compile_all(patterns: Vec<str>) -> Vec<regex.Matcher> fails { ConfigError } {
+    let out: Vec<regex.Matcher> = Vec.new<regex.Matcher>()
+    for p in patterns { out.push(compile(p)?) }
+    out
+}
+
+/// detekt's `simplePatternToRegex`.
+fn simple_pattern(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, ".", "\\."), "*", ".*"), "?", ".") }
+
+/// detekt-core's `qualifiedNameGlobToRegex`.
+fn qualified_glob(s: str) -> str {
+    let a = std.text.replace(std.text.replace(s, ".", "\\."), "**", "//")
+    std.text.replace(std.text.replace(std.text.replace(a, "*", "[^.]*"), "//", ".*"), "?", ".")
+}
+
+fn compile_regexes(c: Conf) -> Regexes fails { ConfigError } {
+    let excluded: Vec<str> = c.function_only_returning_constant_excluded_functions.map { s => simple_pattern(s) }
+    let returns: Vec<str> = c.return_count_excluded_functions.map { s => simple_pattern(s) }
+    let annotated: Vec<str> = c.long_parameter_list_ignore_annotated_parameter.map { s =>
+        std.text.replace(std.text.replace(s, ".", "\\."), "*", ".*")
+    }
+    Regexes {
+        class_naming_class_pattern: compile(c.class_naming_class_pattern)?,
+        constructor_parameter_naming_parameter_pattern: compile(c.constructor_parameter_naming_parameter_pattern)?,
+        constructor_parameter_naming_private_parameter_pattern: compile(c.constructor_parameter_naming_private_parameter_pattern)?,
+        constructor_parameter_naming_exclude_class_pattern: compile(c.constructor_parameter_naming_exclude_class_pattern)?,
+        empty_catch_block_allowed_exception_name_regex: compile(c.empty_catch_block_allowed_exception_name_regex)?,
+        enum_naming_enum_entry_pattern: compile(c.enum_naming_enum_entry_pattern)?,
+        forbidden_comment_comments: compile_all(c.forbidden_comment_comments)?,
+        function_naming_function_pattern: compile(c.function_naming_function_pattern)?,
+        function_naming_exclude_class_pattern: compile(c.function_naming_exclude_class_pattern)?,
+        function_only_returning_constant_excluded_functions: compile_all(excluded)?,
+        function_parameter_naming_parameter_pattern: compile(c.function_parameter_naming_parameter_pattern)?,
+        function_parameter_naming_exclude_class_pattern: compile(c.function_parameter_naming_exclude_class_pattern)?,
+        long_parameter_list_ignore_annotated_parameter: compile_all(annotated)?,
+        object_property_naming_constant_pattern: compile(c.object_property_naming_constant_pattern)?,
+        object_property_naming_property_pattern: compile(c.object_property_naming_property_pattern)?,
+        object_property_naming_private_property_pattern: compile(c.object_property_naming_private_property_pattern)?,
+        package_naming_package_pattern: compile(c.package_naming_package_pattern)?,
+        return_count_excluded_functions: compile_all(returns)?,
+        swallowed_exception_allowed_exception_name_regex: compile(c.swallowed_exception_allowed_exception_name_regex)?,
+        too_generic_exception_caught_allowed_exception_name_regex: compile(c.too_generic_exception_caught_allowed_exception_name_regex)?,
+        top_level_property_naming_constant_pattern: compile(c.top_level_property_naming_constant_pattern)?,
+        top_level_property_naming_property_pattern: compile(c.top_level_property_naming_property_pattern)?,
+        top_level_property_naming_private_property_pattern: compile(c.top_level_property_naming_private_property_pattern)?,
+        unused_parameter_allowed_names: compile(c.unused_parameter_allowed_names)?,
+        unused_private_member_allowed_names: compile(c.unused_private_member_allowed_names)?,
+        unused_private_property_allowed_names: compile(c.unused_private_property_allowed_names)?,
+        variable_naming_variable_pattern: compile(c.variable_naming_variable_pattern)?,
+        variable_naming_private_variable_pattern: compile(c.variable_naming_private_variable_pattern)?,
+        variable_naming_exclude_class_pattern: compile(c.variable_naming_exclude_class_pattern)?,
+    }
+}
+
+/// A `java.nio` glob as a regex over the whole path.
+fn glob_to_regex(glob: str) -> str {
+    let g = if glob.starts_with("glob:") { glob[5u64..glob.len()].clone() } else { glob.clone() }
+    let out = std.bytes.Bytes.new()
+    let group = false
+    let i: u64 = 0
+    while i < g.len() {
+        let b = g.byte(i)
+        if b == 42u8 {
+            if i + 1 < g.len() && g.byte(i + 1) == 42u8 {
+                out.push_str(".*")
+                i += 2
+                continue
+            }
+            out.push_str("[^/]*")
+        } else if b == 63u8 {
+            out.push_str("[^/]")
+        } else if b == 123u8 {
+            group = true
+            out.push_str("(?:")
+        } else if b == 125u8 && group {
+            group = false
+            out.push_byte(41u8)
+        } else if b == 44u8 && group {
+            out.push_byte(124u8)
+        } else if b == 91u8 {
+            out.push_byte(91u8)
+            if i + 1 < g.len() && g.byte(i + 1) == 33u8 {
+                out.push_byte(94u8)
+                i += 1
+            }
+            i += 1
+            while i < g.len() && g.byte(i) != 93u8 {
+                out.push_byte(g.byte(i))
+                i += 1
+            }
+            out.push_byte(93u8)
+        } else {
+            if b == 46u8 || b == 40u8 || b == 41u8 || b == 43u8 || b == 124u8 || b == 94u8 || b == 36u8 || b == 92u8 ||
+                b == 123u8 || b == 125u8 { out.push_byte(92u8) }
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A list option; a scalar is a comma or semicolon separated list.
+fn list_of(n: Node) -> Vec<str> {
+    if n.is_list { return n.items.clone() }
+    let out: Vec<str> = Vec.new<str>()
+    for part in std.text.replace(n.value, ";", ",").split(",") {
+        let item = part.trim()
+        if !item.is_empty() { out.push(item) }
+    }
+    out
+}
+
+fn value_of(n: Node) -> Value {
+    if n.is_list { return Value { items: n.items.clone(), is_list: true } }
+    Value { items: [n.value.clone()], is_list: false }
+}
+
+fn is_list_option(rule: str, key: str) -> bool {
+    key == "nestingFunctions" || key == "ignoreNumbers" || key == "methodNames" || key == "comments" ||
+        key == "exceptionNames" || key == "exceptions" || key == "ignoredExceptionTypes" || key == "excludedFunctions" ||
+        key == "ignoreAnnotatedParameter"
+}
+
+/// Keys detekt accepts and ignores once the defaults are underneath.
+fn is_deprecated_key(rule: str, key: str) -> bool {
+    (rule == "LongParameterList" && key == "threshold") || (rule == "EmptyFunctionBlock" && key == "ignoreOverriddenFunctions") ||
+        (rule == "ForbiddenComment" && (key == "values" || key == "customMessage")) ||
+        (rule == "FunctionOnlyReturningConstant" && key == "excludeAnnotatedFunction") ||
+        ((rule == "ConstructorParameterNaming" || rule == "FunctionNaming" || rule == "FunctionParameterNaming" ||
+            rule == "VariableNaming") && key == "ignoreOverridden") ||
+        (rule == "FunctionParameterNaming" && key == "ignoreOverriddenFunctions") ||
+        (rule == "MemberNameEqualsClassName" && key == "ignoreOverriddenFunction")
+}
+
+fn is_rule_set(name: str) -> bool {
+    name == "complexity" || name == "empty-blocks" || name == "exceptions" || name == "naming" || name == "potential-bugs" ||
+        name == "performance" || name == "style" || name == "coroutines" || name == "comments" || name == "formatting" ||
+        name == "libraries" || name == "ruleauthors"
+}
+
+/// The configuration of a run before it is compiled.
+pub struct Settings {
+    conf: Conf,
+    rules: Vec<RuleInfo>,
+    severities: Vec<str>,
+    set_common: Vec<SetCommon>,
+    style2: Style2Options,
+    /// Names of rules a config turns on that are not implemented.
+    unimplemented: Vec<str>,
+}
+
+pub struct SetCommon {
+    name: str,
+    active: bool,
+    excludes: Vec<str>,
+    includes: Vec<str>,
+    severity: str,
+}
+
+fn default_settings() -> Settings {
+    let severities: Vec<str> = Vec.new<str>()
+    for _r in 0..RULE_COUNT { severities.push("") }
+    Settings { conf: default_conf(), rules: rule_infos(), severities, set_common: Vec.new<SetCommon>(), style2: default_style2_options(), unimplemented: Vec.new<str>() }
+}
+
+/// detekt without `buildUponDefaultConfig`: only what a config file turns on, and none of the default path filters.
+fn Settings.drop_defaults(mut s: Settings) {
+    for r in 0..RULE_COUNT {
+        s.conf.common[r] = Common {
+            active: false, excludes: Vec.new<str>(), includes: Vec.new<str>(),
+            ignore_annotated: Vec.new<str>(), ignore_function: Vec.new<str>(),
+        }
+    }
+}
+
+fn Settings.set_index(mut s: Settings, name: str) -> u64 {
+    for i in 0..s.set_common.len() { if s.set_common[i].name == name { return i } }
+    s.set_common.push(SetCommon { name: name.clone(), active: true, excludes: Vec.new<str>(), includes: Vec.new<str>(), severity: "" })
+    s.set_common.len() - 1
+}
+
+fn Settings.apply(mut s: Settings, file: str, text: str) fails { ConfigError } {
+    let sets = parse_yaml(text) catch { _ => fail ConfigError { message: "$file: cannot parse" } }
+    let implemented = implemented_rules()
+    for set in sets {
+        if !is_rule_set(set.key) { continue }
+        for entry in set.children {
+            if entry.key == "active" {
+                let at = s.set_index(set.key)
+                s.set_common[at].active = entry.value != "false"
+                continue
+            }
+            if entry.key == "severity" {
+                let at = s.set_index(set.key)
+                s.set_common[at].severity = lower_ascii(entry.value)
+                continue
+            }
+            if entry.key == "excludes" || entry.key == "includes" {
+                let at = s.set_index(set.key)
+                if entry.key == "excludes" { s.set_common[at].excludes = list_of(entry) } else { s.set_common[at].includes = list_of(entry) }
+                continue
+            }
+            let found = rule_index(entry.key)
+            let known = false
+            if found is .Some(r) { known = s.rules[r.to_u64()].set == set.key }
+            let turned_on = false
+            for option in entry.children { if option.key == "active" && option.value == "true" { turned_on = true } }
+            if turned_on {
+                let ported = false
+                if found is .Some(r) { ported = known && implemented.contains(r) }
+                if !ported && !s.unimplemented.contains(entry.key) { s.unimplemented.push(entry.key.clone()) }
+            }
+            if !known { continue }
+            let r = (rule_index(entry.key) ?? 0u8).to_u64()
+            for option in entry.children { s.apply_option(file, r, option)? }
+        }
+    }
+}
+
+fn Settings.apply_option(mut s: Settings, file: str, r: u64, option: Node) fails { ConfigError } {
+    let key = option.key.clone()
+    let rule = s.rules[r].id.clone()
+    let at = "$file: ${s.rules[r].set}.$rule.$key"
+    if key == "active" { s.conf.common[r].active = option.value == "true" }
+    else if key == "excludes" { s.conf.common[r].excludes = list_of(option) }
+    else if key == "includes" { s.conf.common[r].includes = list_of(option) }
+    else if key == "ignoreAnnotated" { s.conf.common[r].ignore_annotated = list_of(option) }
+    else if key == "ignoreFunction" { s.conf.common[r].ignore_function = list_of(option) }
+    else if key == "aliases" { s.rules[r].aliases = list_of(option) }
+    else if key == "severity" { s.severities[r] = lower_ascii(option.value) }
+    else if key == "autoCorrect" { }
+    else if s.style2.take(rule, option) { }
+    else {
+        let value = if is_list_option(rule, key) && !option.is_list {
+            Value { items: list_of(option), is_list: true }
+        } else {
+            value_of(option)
+        }
+        let known = s.conf.set_option(rule, key, value) catch { _ => fail ConfigError { message: "$at: bad value" } }
+        if !known && !is_deprecated_key(rule, key) { fail ConfigError { message: "$at: unknown key" } }
+    }
+}
+
+fn Run.add_glob(mut run: Run, mut seen: Vec<str>, glob: str) -> u64 fails { ConfigError } {
+    for i in 0..seen.len() { if seen[i] == glob { return i } }
+    run.globs.push(compile(glob_to_regex(glob))?)
+    seen.push(glob.clone())
+    seen.len() - 1
+}
+
+fn Run.add_filter(mut run: Run, mut seen: Vec<str>, includes: Vec<str>, excludes: Vec<str>) -> PathFilter fails { ConfigError } {
+    let filter = PathFilter { includes: Vec.new<u64>(), excludes: Vec.new<u64>() }
+    for g in includes { filter.includes.push(run.add_glob(mut seen, g)?) }
+    for g in excludes { filter.excludes.push(run.add_glob(mut seen, g)?) }
+    filter
+}
+
+/// Compiles the settings into the read-only state of a run.
+fn make_run(move s: Settings, move table: Vec<u16>, want_ids: bool, move baseline: Set<str>) -> Run fails { ConfigError } {
+    let Settings { conf, rules, severities, set_common, style2, unimplemented } = move s
+    let re = compile_regexes(conf)?
+    let style2_re = compile_style2(conf, style2)?
+    let run = Run {
+        table, conf, rules, re, style2, style2_re, severities, want_ids, baseline,
+        active: Vec.new<bool>(), globs: Vec.new<regex.Matcher>(), filters: Vec.new<PathFilter>(),
+        set_filters: Vec.new<PathFilter>(), ignore_annotated: Vec.new<Vec<regex.Matcher>>(),
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    let implemented = implemented_rules()
+    for r in 0..RULE_COUNT {
+        let on = run.conf.common[r].active && implemented.contains(r.to_u8())
+        let includes: Vec<str> = Vec.new<str>()
+        let excludes: Vec<str> = Vec.new<str>()
+        for i in 0..set_common.len() {
+            if set_common[i].name != run.rules[r].set { continue }
+            if !set_common[i].active { on = false }
+            includes = set_common[i].includes.clone()
+            excludes = set_common[i].excludes.clone()
+            if run.severities[r].is_empty() { run.severities[r] = set_common[i].severity.clone() }
+        }
+        if run.severities[r].is_empty() { run.severities[r] = "warning" }
+        run.active.push(on)
+        let set_filter = run.add_filter(mut seen, includes, excludes)?
+        run.set_filters.push(set_filter)
+        let rule_includes = run.conf.common[r].includes.clone()
+        let rule_excludes = run.conf.common[r].excludes.clone()
+        let filter = run.add_filter(mut seen, rule_includes, rule_excludes)?
+        run.filters.push(filter)
+        let patterns: Vec<str> = run.conf.common[r].ignore_annotated.map { g => qualified_glob(g) }
+        run.ignore_annotated.push(compile_all(patterns)?)
+    }
+    run
+}

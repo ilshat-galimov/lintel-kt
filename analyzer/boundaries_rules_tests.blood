@@ -1,0 +1,147 @@
+namespace bloodlint
+
+fn bd_use() -> Vec<BdSrc> {
+    let out: Vec<BdSrc> = Vec.new<BdSrc>()
+    out.push(bd_at("a/src/main/kotlin/A.kt", "package p.a\nclass InA\nclass Both\n"))
+    out.push(bd_at("b/src/main/kotlin/B.kt", "package p.a\nclass Both\n"))
+    out.push(bd_at("b/src/main/kotlin/C.kt", "package p.b\nclass InB { class Nested }\nclass Id\n"))
+    out.push(bd_at("c/src/main/kotlin/Own.kt", "package p.c\nclass Own\n"))
+    out.push(bd_at("c/src/main/kotlin/U.kt", "import p.a.InA\nimport p.a.Both\nimport p.b.InB.Nested\nimport p.b.Id\nimport p.c.Own\nimport java.util.List\nimport org.slf4j.Logger\nimport p.a.Gen\n"))
+    out
+}
+
+/// The lines of `U.kt` the rule `r` reports.
+fn bd_reported(keys: str) -> str {
+    let yaml = "rules:\n  r:\n    reason: why\n    from: [\":c\"]\n$keys"
+    let report = bd_run(yaml, bd_use(), "")
+    let out = ""
+    for line in bd_text(report.tsv).split("\n") {
+        let p = line.split("\t")
+        if p.len() == 4 { out.push("${p[2]};") }
+    }
+    out
+}
+
+test "boundaries rules: denyModules needs every target, allowModules any" {
+    assert bd_reported("    denyModules: [\":a\"]\n") == "1;"
+    assert bd_reported("    denyModules: [\":a\", \":b\"]\n") == "1;2;3;4;"
+    assert bd_reported("    allowModules: [\":a\"]\n") == "3;4;"
+    assert bd_reported("    allowModules: [\":b\"]\n") == "1;"
+}
+
+test "boundaries rules: an empty allow list is a present key" {
+    assert bd_reported("    allowModules: []\n") == "1;2;3;4;"
+    assert bd_reported("    allowPackages: []\n") == "6;7;"
+}
+
+test "boundaries rules: package keys and except" {
+    assert bd_reported("    allowPackages: [\"java.**\"]\n") == "7;"
+    assert bd_reported("    denyPackages:\n      - p.a.*\n      - org.**\n") == "1;2;7;8;"
+    assert bd_reported("    denyModules: [\":**\"]\n    except: [\"p.a.InA\"]\n") == "2;3;4;"
+    assert bd_reported("    allowPackages: [\"x\"]\n    except: [\"org.slf4j.*\"]\n") == "6;"
+}
+
+test "boundaries rules: a package pattern also matches the name cut after its class" {
+    assert bd_reported("    denyPackages: [\"p.b.*\"]\n") == "3;4;"
+    assert bd_reported("    denyPackages: [\"p.b.InB\"]\n") == "3;"
+    assert bd_reported("    denyPackages: [\"p.*\"]\n") == ""
+    assert bd_reported("    denyModules: [\":b\"]\n    except: [\"p.b.*\"]\n") == ""
+}
+
+fn bd_module_matches(pattern: str, name: str) -> bool { bd_segments(bd_module_parts(pattern), 0, bd_module_parts(name), 0) }
+
+fn bd_package_matches(pattern: str, name: str) -> bool { bd_any_package(bd_patterns([pattern.clone()]), name) }
+
+test "boundaries rules: module and package pattern forms" {
+    assert bd_module_matches(":a:*:domain", ":a:x:domain")
+    assert !bd_module_matches(":a:*:domain", ":a:domain")
+    assert !bd_module_matches(":a:*:domain", ":a:x:y:domain")
+    assert bd_module_matches(":*legacy-dependencies", ":old-legacy-dependencies")
+    assert bd_module_matches(":*legacy-dependencies", ":legacy-dependencies")
+    assert !bd_module_matches(":*legacy-dependencies", ":legacy-dependencies-2")
+    assert bd_module_matches(":common:**", ":common")
+    assert bd_module_matches(":common:**", ":common:a:b")
+    assert !bd_module_matches(":common:**", ":common-modules")
+    assert !bd_module_matches(":common", ":common:config")
+    assert bd_module_matches(":", ":")
+    assert bd_module_matches(":**", ":")
+    assert bd_package_matches("java.**", "java.util.List")
+    assert !bd_package_matches("java.**", "javax.crypto.Cipher")
+    assert bd_package_matches("com.foo.*", "com.foo.Bar.CONST")
+    assert bd_package_matches("com.foo.*", "com.foo.Bar.Nested")
+    assert bd_package_matches("com.foo.*", "com.foo.*")
+    assert !bd_package_matches("com.foo.*", "com.foo.sub.Bar")
+    assert !bd_package_matches("com.fo", "com.foo")
+    assert bd_package_matches("com.*.Bar", "com.x.Bar")
+}
+
+test "boundaries rules: output format, order and one finding per rule, line and name" {
+    let yaml = "checks: [imports, qualified-names]\nrules:\n  z:\n    reason: \"zz\"\n    from: \":c\"\n    denyPackages: [\"org.**\", \"org.a.B\"]\n  a:\n    reason: aa\n    from: [\":c\"]\n    denyModules: [\":a\", \":b\"]\n"
+    let src = bd_use()
+    src.push(bd_at("c/src/main/kotlin/V.kt", "import p.a.Both; val x = p.a.Both() to org.a.B()\n"))
+    let report = bd_run(yaml, src, "")
+    let tsv = bd_text(report.tsv)
+    assert tsv.ends_with("a\t/r/c/src/main/kotlin/V.kt\t1\t:c must not use p.a.Both from :a|:b: aa\nz\t/r/c/src/main/kotlin/V.kt\t1\t:c must not use org.a.B: zz\n")
+    assert report.found
+    let xml = bd_text(report.xml)
+    assert xml.contains("<file name=\"c/src/main/kotlin/V.kt\">\n\t<error line=\"1\" column=\"1\" severity=\"error\" message=\":c must not use p.a.Both from :a|:b: aa\" source=\"boundaries.a\" />\n")
+    assert xml.contains("\t<error line=\"1\" column=\"1\" severity=\"error\" message=\":c must not use org.a.B: zz\" source=\"boundaries.z\" />\n</file>\n</checkstyle>")
+}
+
+test "boundaries rules: checks select what is reported, edges keep everything" {
+    let yaml = "checks: [same-package]\nrules:\n  r:\n    reason: why\n    from: [\":c\"]\n    denyModules: [\":a\"]\n"
+    let report = bd_run(yaml, bd_use(), "")
+    assert !report.found
+    assert bd_text(report.edges).contains(":c\t:a\timport\tc/src/main/kotlin/U.kt\t1\tp.a.InA\n")
+}
+
+test "boundaries baseline: round trip and stale entries" {
+    let yaml = "rules:\n  r:\n    reason: why\n    from: [\":c\"]\n    denyModules: [\":a\", \":b\"]\n"
+    let first = bd_run(yaml, bd_use(), "")
+    let baseline = bd_text(first.baseline)
+    assert baseline == "r\tc/src/main/kotlin/U.kt\tp.a.Both\nr\tc/src/main/kotlin/U.kt\tp.a.InA\nr\tc/src/main/kotlin/U.kt\tp.b.Id\nr\tc/src/main/kotlin/U.kt\tp.b.InB.Nested\n"
+    let second = bd_run(yaml, bd_use(), "# accepted\n\n$baseline")
+    assert !second.found
+    assert second.tsv.is_empty()
+    assert second.stale.is_empty()
+    let third = bd_run(yaml, bd_use(), "r\tgone.kt\tp.a.InA\n")
+    assert third.found
+    assert third.stale.len() == 1
+}
+
+fn bd_error(modules: str, yaml: str) -> str {
+    try {
+        let m = bd_modules(modules, "/r")?
+        let _ = bd_rules(yaml, m)?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+test "boundaries config errors" {
+    let head = "rules:\n  r:\n    reason: why\n    from: [\":a\"]\n"
+    assert bd_error(BD_MODS, "$head    denyModules: [\":b\"]\n") == ""
+    assert bd_error("a a\n", "") == "modules: bad line: a a"
+    assert bd_error("", "") == "modules: no modules"
+    assert bd_error(":a\ta\n:a\tb\n", "") == "modules: :a listed twice"
+    assert bd_error(":a\ta\n:b\ta\n", "") == "modules: /r/a listed twice"
+    assert bd_error(BD_MODS, "rules:\n\t- x: [\n") == "rules: cannot parse"
+    assert bd_error(BD_MODS, "rule: {}\n") == "rules: rule: unknown key"
+    assert bd_error(BD_MODS, "checks: [import]\n") == "rules: unknown check: import"
+    assert bd_error(BD_MODS, "rules: x\n") == "rules: rules: expected a map"
+    assert bd_error(BD_MODS, "$head    deny: [x]\n") == "rules: r.deny: unknown key"
+    assert bd_error(BD_MODS, "$head    except: [x]\n") == "rules: r: no allow or deny key"
+    assert bd_error(BD_MODS, "rules:\n  r:\n    from: [\":a\"]\n    denyPackages: [x]\n") == "rules: r: no reason"
+    assert bd_error(BD_MODS, "rules:\n  r:\n    reason: why\n    denyPackages: [x]\n") == "rules: r: no from"
+    assert bd_error(BD_MODS, "$head    denyModules: [\":nope\"]\n") == "rules: r.denyModules: no module matches :nope"
+    assert bd_error(BD_MODS, "$head    allowModules: [\"a\"]\n") == "rules: r.allowModules: a module pattern starts with ':': a"
+    assert bd_error(BD_MODS, "$head    reason: again\n") == "rules: r.reason: given twice"
+}
+
+test "boundaries arguments" {
+    let args = bd_args(["boundaries", "--rules", "r", "--modules", "m", "--print-baseline", "--jobs", "1", "d"])
+    assert args is .Some(a) && a.print_baseline && a.serial && a.inputs.len() == 1
+    assert bd_args(["boundaries", "--rules", "r", "d"]).is_none()
+    assert bd_args(["boundaries", "--rules", "r", "--modules", "m", "--report", "x", "d"]).is_none()
+}

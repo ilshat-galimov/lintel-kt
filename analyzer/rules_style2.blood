@@ -1,0 +1,584 @@
+namespace bloodlint
+
+// Rules of the style (second half) sets. List every ported rule in `style2_implemented`.
+
+fn style2_implemented(mut out: Vec<u8>) {
+    out.push(R_DESTRUCTURING_DECLARATION_WITH_TOO_MANY_ENTRIES)
+    out.push(R_EQUALS_NULL_CALL)
+    out.push(R_EXPLICIT_IT_LAMBDA_PARAMETER)
+    out.push(R_FORBIDDEN_COMMENT)
+    out.push(R_FUNCTION_ONLY_RETURNING_CONSTANT)
+    out.push(R_LOOP_WITH_TOO_MANY_JUMP_STATEMENTS)
+    out.push(R_MAY_BE_CONST)
+    out.push(R_MODIFIER_ORDER)
+    out.push(R_NESTED_CLASSES_VISIBILITY)
+    out.push(R_NEW_LINE_AT_END_OF_FILE)
+    out.push(R_OPTIONAL_ABSTRACT_KEYWORD)
+    out.push(R_PROTECTED_MEMBER_IN_FINAL_CLASS)
+    out.push(R_SAFE_CAST)
+    out.push(R_SERIAL_VERSION_U_I_D_IN_SERIALIZABLE_CLASS)
+}
+
+fn style2_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    let t = f.t
+    new_line_at_end_of_file(run, f, mut out)
+    // Rules whose visitor does not call `super` skip what is nested in what they visited.
+    let if_end: u64 = 0
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if k == K_LINE_COMMENT || k == K_BLOCK_COMMENT {
+            forbidden_comment(run, f, mut out, i)
+        } else if k == K_MULTI_VARIABLE_DECLARATION {
+            destructuring_entries(run, f, mut out, i)
+        } else if k == K_CALL {
+            equals_null_call(run, f, mut out, i)
+        } else if k == K_LAMBDA {
+            explicit_it(run, f, mut out, i)
+        } else if is_function(k) {
+            returning_constant(run, f, mut out, i)
+        } else if is_loop(k) {
+            loop_jumps(run, f, mut out, i)
+        } else if is_modifier_list(k) {
+            modifier_order(run, f, mut out, i)
+        } else if k == K_IF && i >= if_end {
+            if_end = t.next(i)
+            safe_cast(run, f, mut out, i)
+        } else if k == K_CLASS || k == K_ENUM_ENTRY {
+            nested_classes_visibility(run, f, mut out, i)
+            optional_abstract(run, f, mut out, i)
+            protected_member(run, f, mut out, i)
+            serial_version_class(run, f, mut out, i)
+        } else if k == K_OBJECT || k == K_OBJECT_LITERAL {
+            serial_version_object(run, f, mut out, i)
+        }
+    }
+    may_be_const(run, f, mut out)
+}
+
+// ---- NewLineAtEndOfFile
+
+fn new_line_at_end_of_file(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_NEW_LINE_AT_END_OF_FILE) { return }
+    let n = f.t.src.len()
+    if n == 0 || f.t.src[n - 1] == 10u8 { return }
+    report_range(run, f, mut out, R_NEW_LINE_AT_END_OF_FILE, 0, NONE, n, n, n, 0,
+        "The file ${f.path} is not ending with a new line.")
+}
+
+// ---- ForbiddenComment
+
+fn forbidden_comment(run: Run, f: File, mut out: Vec<Finding>, comment: u64) {
+    if !f.enabled(R_FORBIDDEN_COMMENT) { return }
+    let t = f.t
+    let owner = t.comment_owner(comment)
+    let under = t.comment_parent(comment, owner)
+    if t.kind(comment) == K_BLOCK_COMMENT && t.is_kdoc(comment) {
+        for s in t.doc_sections(comment) {
+            forbidden_text(run, f, mut out, s.content, owner, under, comment, s.from, s.to)
+        }
+    } else {
+        let content = comment_content(t.text(comment).trim_end())
+        forbidden_text(run, f, mut out, content, owner, under, comment, t.start(comment), t.end(comment))
+    }
+}
+
+fn forbidden_text(run: Run, f: File, mut out: Vec<Finding>, content: str, elem: u64, under: u64, sig: u64, from: u64,
+    to: u64) {
+    if !run.conf.forbidden_comment_allowed_patterns.is_empty() {
+        if regex.find(run.style2_re.allowed, content) is .Some(_) { return }
+    }
+    let lowered = lower_ascii(content)
+    for value in run.style2.values {
+        if lowered.contains(lower_ascii(value)) {
+            let message = if run.style2.custom_message.is_empty() {
+                "This comment contains '$value' that has been defined as forbidden."
+            } else {
+                run.style2.custom_message.clone()
+            }
+            report_range(run, f, mut out, R_FORBIDDEN_COMMENT, elem, under, from, from, to, sig, message)
+        }
+    }
+    for i in 0..run.style2_re.comments.len() {
+        if regex.find(run.style2_re.comments[i], content) is .Some(_) {
+            let message = "This comment contains '${run.conf.forbidden_comment_comments[i]}' that has been defined as forbidden."
+            if i < run.style2.reasons.len() {
+                if run.style2.reasons[i] is .Some(reason) { message = reason.clone() }
+            }
+            report_range(run, f, mut out, R_FORBIDDEN_COMMENT, elem, under, from, from, to, sig, message)
+        }
+    }
+}
+
+// ---- DestructuringDeclarationWithTooManyEntries
+
+fn destructuring_entries(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    if !f.enabled(R_DESTRUCTURING_DECLARATION_WITH_TOO_MANY_ENTRIES) { return }
+    let t = f.t
+    let count: u64 = 0
+    let c = node + 1
+    while c < t.next(node) {
+        if t.kind(c) == K_VARIABLE_DECLARATION { count += 1 }
+        c = t.next(c)
+    }
+    let max = run.conf.destructuring_declaration_with_too_many_entries_max_destructuring_entries
+    if count <= max { return }
+    // In PSI `val (a, b) = x` is one element; in loops and lambdas only the parentheses are.
+    let element = if t.kind(t.parent(node)) == K_PROPERTY { t.kdoc_node(t.parent(node)) } else { node }
+    report(run, f, mut out, R_DESTRUCTURING_DECLARATION_WITH_TOO_MANY_ENTRIES, element,
+        "The destructuring declaration contains $count but only $max are allowed.")
+}
+
+// ---- EqualsNullCall
+
+fn equals_null_call(run: Run, f: File, mut out: Vec<Finding>, call: u64) {
+    if !f.enabled(R_EQUALS_NULL_CALL) { return }
+    let t = f.t
+    let name = t.call_name(call)
+    if name == NONE || !t.text_is(name, "equals") || t.trailing_lambda(call) != NONE { return }
+    let args = t.value_arguments(call)
+    if args.len() != 1 || !t.text_is(args[0], "null") { return }
+    report_call(run, f, mut out, R_EQUALS_NULL_CALL, call,
+        "Equals() method is called with null as parameter. Consider using == to compare to null.")
+}
+
+// ---- ExplicitItLambdaParameter
+
+fn explicit_it(run: Run, f: File, mut out: Vec<Finding>, lambda: u64) {
+    if !f.enabled(R_EXPLICIT_IT_LAMBDA_PARAMETER) { return }
+    let t = f.t
+    let params = t.child(lambda, K_LAMBDA_PARAMETERS)
+    if params == NONE { return }
+    let count: u64 = 0
+    let found = false
+    let c = params + 1
+    while c < t.next(params) {
+        let k = t.kind(c)
+        if k == K_VARIABLE_DECLARATION || k == K_MULTI_VARIABLE_DECLARATION { count += 1 }
+        if k == K_VARIABLE_DECLARATION {
+            let name = t.child(c, K_SIMPLE_ID)
+            if name != NONE && (t.text_is(name, "it") || t.text_is(name, "`it`")) { found = true }
+        }
+        c = t.next(c)
+    }
+    if !found { return }
+    let message = if count == 1 {
+        "This explicit usage of `it` as the lambda parameter name can be omitted."
+    } else {
+        "`it` should not be used as name for a lambda parameter."
+    }
+    report(run, f, mut out, R_EXPLICIT_IT_LAMBDA_PARAMETER, lambda, message)
+}
+
+// ---- FunctionOnlyReturningConstant
+
+fn Tree.is_constant_value(t: Tree, i: u64) -> bool {
+    i != NONE && (is_literal(t.kind(i)) || t.kind(i) == K_NULL_LITERAL || t.is_plain_string(i))
+}
+
+fn Tree.returns_constant(t: Tree, function: u64) -> bool {
+    let body = t.body_of(function)
+    if body == NONE { return false }
+    if !t.is_block_body(body) { return t.is_constant_value(body) }
+    let items = t.block_items(body)
+    if items.len() != 1 || t.kind(items[0]) != K_JUMP { return false }
+    let token = items[0] + 1
+    let value = NONE
+    if t.kind(token) == T_RETURN {
+        value = t.sibling(token)
+    } else if t.kind(token) == T_RETURN_AT {
+        let label = t.sibling(token)
+        if label != NONE { value = t.sibling(label) }
+    }
+    t.is_constant_value(value)
+}
+
+fn returning_constant(run: Run, f: File, mut out: Vec<Finding>, function: u64) {
+    if !f.enabled(R_FUNCTION_ONLY_RETURNING_CONSTANT) { return }
+    let t = f.t
+    if run.conf.function_only_returning_constant_ignore_overridable_function {
+        if t.is_override(function) || t.is_open(function) { return }
+        let owner = t.ancestor(function, is_class_node)
+        if owner != NONE && t.is_interface(owner) { return }
+    }
+    if run.conf.function_only_returning_constant_ignore_actual_function && t.has_modifier(function, "actual") { return }
+    if !t.returns_constant(function) { return }
+    let name = t.name(function)
+    if !name.is_empty() && any_matches(run.re.function_only_returning_constant_excluded_functions, name) { return }
+    if !run.style2_re.exclude_annotated.is_empty() {
+        for ann in t.annotations(function) {
+            for ty in t.annotation_types(ann) {
+                for fq in t.qualified_names(t.text(ty)) {
+                    if annotation_name_matches(fq, run.style2_re.exclude_annotated) { return }
+                }
+            }
+        }
+    }
+    let shown = if name.is_empty() { "<no name provided>" } else { name }
+    report_decl(run, f, mut out, R_FUNCTION_ONLY_RETURNING_CONSTANT, function,
+        "$shown is returning a constant. Prefer declaring a constant instead.")
+}
+
+// ---- LoopWithTooManyJumpStatements
+
+fn loop_jumps(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    if !f.enabled(R_LOOP_WITH_TOO_MANY_JUMP_STATEMENTS) { return }
+    let t = f.t
+    let body = t.child(node, K_CONTROL_STRUCTURE_BODY)
+    if body == NONE { return }
+    let count: u64 = 0
+    let c = body + 1
+    while c < t.next(body) {
+        if is_loop(t.kind(c)) {
+            c = t.next(c)
+            continue
+        }
+        if t.kind(c) == K_JUMP {
+            let token = t.kind(c + 1)
+            if token == T_BREAK || token == T_CONTINUE || token == T_BREAK_AT || token == T_CONTINUE_AT { count += 1 }
+        }
+        c += 1
+    }
+    if count <= run.conf.loop_with_too_many_jump_statements_max_jump_count { return }
+    // Reported on the `for`, `while` or `do` keyword.
+    let spot = Spot { pos: node, end: t.end(node + 1), sig: node, elem: node }
+    report_spot(run, f, mut out, R_LOOP_WITH_TOO_MANY_JUMP_STATEMENTS, spot,
+        "The loop contains more than one break or continue statement. The code should be refactored to increase readability.")
+}
+
+// ---- ModifierOrder
+
+fn modifier_order(run: Run, f: File, mut out: Vec<Finding>, list: u64) {
+    if !f.enabled(R_MODIFIER_ORDER) { return }
+    let t = f.t
+    let words: Vec<str> = Vec.new<str>()
+    let last = list
+    let c = list + 1
+    while c < t.next(list) {
+        if t.kind(c) != K_ANNOTATION && !t.is_comment(c) { words.push(t.text(c)) }
+        c = t.next(c)
+    }
+    if t.kind(list) == K_MODIFIERS {
+        // `enum`, `fun` and `companion` are modifiers in PSI but not inside the list here.
+        let after = t.sibling(list)
+        if after != NONE && (t.kind(after) == T_ENUM || t.kind(after) == T_FUN && t.kind(t.parent(list)) == K_CLASS ||
+            t.kind(after) == T_COMPANION) {
+            words.push(t.text(after))
+            last = after
+        }
+    }
+    // A stable insertion sort.
+    let sorted: Vec<str> = Vec.new<str>()
+    let ordered = true
+    for i in 0..words.len() {
+        if i > 0 && modifier_rank(words[i]) < modifier_rank(words[i - 1]) { ordered = false }
+    }
+    if ordered { return }
+    for rank in 0..28u64 {
+        for w in words { if modifier_rank(w) == rank { sorted.push(w.clone()) } }
+    }
+    let joined = ""
+    for w in sorted {
+        if !joined.is_empty() { joined.push(" ") }
+        joined.push(w)
+    }
+    // Parameter modifiers are a sibling of their parameter here, a child in PSI.
+    let elem = list
+    if t.kind(list) == K_PARAM_MODIFIERS {
+        let param = t.sibling(list)
+        if param != NONE && t.kind(param) == K_PARAM { elem = param }
+    }
+    let spot = Spot { pos: list, end: t.end(last), sig: list, elem }
+    report_spot(run, f, mut out, R_MODIFIER_ORDER, spot, "Modifier order should be: $joined")
+}
+
+// ---- NestedClassesVisibility
+
+fn nested_classes_visibility(run: Run, f: File, mut out: Vec<Finding>, klass: u64) {
+    if !f.enabled(R_NESTED_CLASSES_VISIBILITY) { return }
+    let t = f.t
+    if t.kind(t.parent(klass)) != K_SOURCE_FILE || t.is_interface(klass) || !t.has_modifier(klass, "internal") { return }
+    let body = t.class_body(klass)
+    if body == NONE { return }
+    let c = body + 1
+    while c < t.next(body) {
+        let k = t.kind(c)
+        if (k == K_CLASS || k == K_OBJECT) && t.has_modifier(c, "public") && !t.has_modifier(c, "enum") &&
+            t.child(c, T_ENUM) == NONE {
+            report(run, f, mut out, R_NESTED_CLASSES_VISIBILITY, t.kdoc_node(c),
+                "The explicit public modifier still results in an internal nested class.")
+        }
+        c = t.next(c)
+    }
+}
+
+// ---- OptionalAbstractKeyword
+
+fn optional_abstract(run: Run, f: File, mut out: Vec<Finding>, klass: u64) {
+    if !f.enabled(R_OPTIONAL_ABSTRACT_KEYWORD) { return }
+    let t = f.t
+    if !t.is_interface(klass) { return }
+    abstract_keyword(run, f, mut out, klass)
+    let body = t.class_body(klass)
+    if body == NONE { return }
+    let c = body + 1
+    while c < t.next(body) {
+        if t.kind(c) == K_PROPERTY || t.kind(c) == K_FUN { abstract_keyword(run, f, mut out, c) }
+        c = t.next(c)
+    }
+}
+
+fn abstract_keyword(run: Run, f: File, mut out: Vec<Finding>, declaration: u64) {
+    let t = f.t
+    let list = t.child(declaration, K_MODIFIERS)
+    if list == NONE { return }
+    let c = list + 1
+    while c < t.next(list) {
+        if t.kind(c) != K_ANNOTATION && t.text_is(c, "abstract") {
+            report(run, f, mut out, R_OPTIONAL_ABSTRACT_KEYWORD, c, "The abstract keyword on this declaration is unnecessary.")
+        }
+        c = t.next(c)
+    }
+}
+
+// ---- ProtectedMemberInFinalClass
+
+fn protected_member(run: Run, f: File, mut out: Vec<Finding>, klass: u64) {
+    if !f.enabled(R_PROTECTED_MEMBER_IN_FINAL_CLASS) { return }
+    let t = f.t
+    if t.has_modifier(klass, "abstract") || t.is_open(klass) || t.has_modifier(klass, "sealed") { return }
+    if t.is_enum(klass) || t.has_modifier(klass, "enum") || t.child(klass, T_ENUM) != NONE { return }
+    let constructor = t.child(klass, K_PRIMARY_CTOR)
+    if constructor != NONE { protected_declaration(run, f, mut out, constructor) }
+    let body = t.class_body(klass)
+    if body == NONE { return }
+    let c = body + 1
+    while c < t.next(body) {
+        let k = t.kind(c)
+        if is_declaration(k) || k == K_TYPE_ALIAS { protected_declaration(run, f, mut out, c) }
+        c = t.next(c)
+    }
+    // detekt visits companion objects a second time.
+    let companion = body + 1
+    while companion < t.next(body) {
+        if t.kind(companion) == K_COMPANION { protected_declaration(run, f, mut out, companion) }
+        companion = t.next(companion)
+    }
+}
+
+fn protected_declaration(run: Run, f: File, mut out: Vec<Finding>, declaration: u64) {
+    let t = f.t
+    if !t.has_modifier(declaration, "protected") || t.is_override(declaration) { return }
+    if t.kind(declaration) == K_FUN && t.name(declaration) == "finalize" && !t.is_private(declaration) {
+        let params = t.child(declaration, K_PARAMS)
+        if params != NONE && t.parameters(params).is_empty() { return }
+    }
+    report(run, f, mut out, R_PROTECTED_MEMBER_IN_FINAL_CLASS, t.kdoc_node(declaration),
+        "Member with protected visibility in final class is private. Consider using private or internal as modifier.")
+}
+
+// ---- SafeCast
+
+fn safe_cast(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    if !f.enabled(R_SAFE_CAST) { return }
+    let t = f.t
+    let open = t.child(node, T_LPAREN)
+    if open == NONE { return }
+    let condition = t.sibling(open)
+    if condition == NONE || t.kind(condition) != K_CHECK_EXPRESSION || t.kind(condition + 1) != K_SIMPLE_ID { return }
+    let is_check = false
+    let negated = false
+    let c = condition + 1
+    while c < t.next(condition) {
+        if t.text_is(c, "is") { is_check = true }
+        if t.text_is(c, "!is") {
+            is_check = true
+            negated = true
+        }
+        if t.kind(c) == T_BANG { negated = true }
+        c = t.next(c)
+    }
+    if !is_check { return }
+    let identifier = t.text(condition + 1)
+    let close = t.sibling(condition)
+    if close == NONE { return }
+    let then = t.sibling(close)
+    let other = NONE
+    let else_token = t.child(node, T_ELSE)
+    if else_token != NONE { other = t.sibling(else_token) }
+    if then != NONE && t.kind(then) != K_CONTROL_STRUCTURE_BODY { then = NONE }
+    let kept = t.single_expression(if negated { other } else { then })
+    let fallback = t.single_expression(if negated { then } else { other })
+    if kept == NONE || fallback == NONE || !t.text_is(kept, identifier) || t.kind(fallback) != K_NULL_LITERAL { return }
+    report(run, f, mut out, R_SAFE_CAST, node, "This cast should be replaced with a safe cast: as?")
+}
+
+// ---- SerialVersionUIDInSerializableClass
+
+fn Tree.implements_serializable(t: Tree, i: u64) -> bool {
+    let c = i + 1
+    while c < t.next(i) {
+        if t.kind(c) == K_DELEGATION_SPECIFIER && t.text_is(c, "Serializable") { return true }
+        c = t.next(c)
+    }
+    false
+}
+
+fn missing_serial_version(run: Run, f: File, mut out: Vec<Finding>, declaration: u64, kind: str) {
+    let t = f.t
+    let name = t.safe_name(declaration)
+    report_decl(run, f, mut out, R_SERIAL_VERSION_U_I_D_IN_SERIALIZABLE_CLASS, declaration,
+        "The $kind $name implements the `Serializable` interface and should thus define a `serialVersionUID`.")
+}
+
+fn serial_version_class(run: Run, f: File, mut out: Vec<Finding>, klass: u64) {
+    if !f.enabled(R_SERIAL_VERSION_U_I_D_IN_SERIALIZABLE_CLASS) { return }
+    let t = f.t
+    if t.is_interface(klass) || !t.implements_serializable(klass) { return }
+    let body = t.class_body(klass)
+    let companion = if body == NONE { NONE } else { t.child(body, K_COMPANION) }
+    if companion == NONE {
+        missing_serial_version(run, f, mut out, klass, "class")
+    } else {
+        serial_version_in(run, f, mut out, companion, klass, "class")
+    }
+}
+
+fn serial_version_object(run: Run, f: File, mut out: Vec<Finding>, object: u64) {
+    if !f.enabled(R_SERIAL_VERSION_U_I_D_IN_SERIALIZABLE_CLASS) { return }
+    if !f.t.implements_serializable(object) { return }
+    serial_version_in(run, f, mut out, object, object, "object")
+}
+
+fn serial_version_in(run: Run, f: File, mut out: Vec<Finding>, holder: u64, parent: u64, kind: str) {
+    let t = f.t
+    let body = t.class_body(holder)
+    let property = NONE
+    if body != NONE {
+        let c = body + 1
+        while c < t.next(body) && property == NONE {
+            if t.kind(c) == K_PROPERTY && t.name(c) == "serialVersionUID" { property = c }
+            c = t.next(c)
+        }
+    }
+    if property == NONE {
+        missing_serial_version(run, f, mut out, parent, kind)
+        return
+    }
+    if t.has_modifier(property, "const") && t.is_private(property) && t.has_long_value(property) { return }
+    report_property(run, f, mut out, R_SERIAL_VERSION_U_I_D_IN_SERIALIZABLE_CLASS, property,
+        "The property `serialVersionUID` signature is not correct. `serialVersionUID` should be `private` and `constant` and its type should be `Long`")
+}
+
+/// Typed `Long`, or initialized with a literal or prefix expression that reads as a `Long`.
+fn Tree.has_long_value(t: Tree, property: u64) -> bool {
+    let variable = t.child(property, K_VARIABLE_DECLARATION)
+    if variable != NONE {
+        let colon = t.child(variable, T_COLON)
+        if colon != NONE {
+            let ty = t.sibling(colon)
+            if ty != NONE && t.text_is(ty, "Long") { return true }
+        }
+    }
+    let eq = t.child(property, T_EQ)
+    if eq == NONE { return false }
+    let value = t.sibling(eq)
+    if value == NONE { return false }
+    let text = t.text(value)
+    text.ends_with("L") && is_long_text(text[0u64..text.len() - 1].clone())
+}
+
+// ---- MayBeConst
+
+/// The constant names of an object declaration, visible until `end`.
+struct ConstScope {
+    end: u64,
+    names: Vec<str>,
+}
+
+/// Names of the `const` properties that are direct children of `holder`.
+fn Tree.constant_names(t: Tree, holder: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if holder == NONE { return out }
+    let c = holder + 1
+    while c < t.next(holder) {
+        if t.kind(c) == K_PROPERTY && t.has_modifier(c, "const") { out.push(t.name(c)) }
+        c = t.next(c)
+    }
+    out
+}
+
+fn may_be_const(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_MAY_BE_CONST) { return }
+    let t = f.t
+    let top = t.constant_names(0)
+    let local: Vec<str> = Vec.new<str>()
+    let scopes: Vec<ConstScope> = Vec.new<ConstScope>()
+    let i: u64 = 1
+    while i < t.n {
+        while !scopes.is_empty() && i >= scopes[scopes.len() - 1].end {
+            let last = scopes.len() - 1
+            let kept: Vec<str> = Vec.new<str>()
+            for name in local { if !scopes[last].names.contains(name) { kept.push(name.clone()) } }
+            local = kept
+            scopes.truncate(last)
+        }
+        let k = t.kind(i)
+        // Object literals are skipped with everything in them.
+        if k == K_OBJECT_LITERAL {
+            i = t.next(i)
+            continue
+        }
+        if k == K_OBJECT || k == K_COMPANION {
+            let names = t.constant_names(t.class_body(i))
+            for name in names { local.push(name.clone()) }
+            scopes.push(ConstScope { end: t.next(i), names })
+        } else if k == K_PROPERTY && t.can_be_const(i, top, local) {
+            let name = t.name(i)
+            let shown = if name.is_empty() { "<no name provided>" } else { name }
+            report_property(run, f, mut out, R_MAY_BE_CONST, i, "$shown can be a `const val`.")
+        }
+        i += 1
+    }
+}
+
+fn Tree.can_be_const(t: Tree, property: u64, top: Vec<str>, local: Vec<str>) -> bool {
+    let p = t.parent(property)
+    if t.kind(p) != K_SOURCE_FILE {
+        if t.kind(p) != K_CLASS_BODY { return false }
+        let owner = t.kind(t.parent(p))
+        if owner != K_OBJECT && owner != K_COMPANION { return false }
+    }
+    let binding = t.child(property, K_BINDING_PATTERN_KIND)
+    if binding != NONE && t.text_is(binding, "var") { return false }
+    if t.has_modifier(property, "const") || t.has_modifier(property, "actual") || t.is_override(property) { return false }
+    let after = t.sibling(property)
+    if t.child(property, K_GETTER) != NONE || after != NONE && t.kind(after) == K_GETTER { return false }
+    let annotations = t.annotations(property)
+    if !annotations.is_empty() {
+        let jvm_field = false
+        for a in annotations { if t.text_is(a, "@JvmField") { jvm_field = true } }
+        if !jvm_field { return false }
+    }
+    let eq = t.child(property, T_EQ)
+    if eq == NONE { return false }
+    let value = t.sibling(eq)
+    value != NONE && t.is_const_expression(value, top, local)
+}
+
+fn Tree.is_const_expression(t: Tree, i: u64, top: Vec<str>, local: Vec<str>) -> bool {
+    if is_literal(t.kind(i)) || t.is_plain_string(i) { return true }
+    let text = t.text(i)
+    if top.contains(text) || local.contains(text) { return true }
+    let k = t.kind(i)
+    if k == K_PARENTHESIZED_EXPRESSION {
+        let open = t.child(i, T_LPAREN)
+        let inner = if open == NONE { NONE } else { t.sibling(open) }
+        return inner != NONE && t.is_const_expression(inner, top, local)
+    }
+    if k != K_ADDITIVE_EXPRESSION && k != K_MULTIPLICATIVE_EXPRESSION { return false }
+    let left = i + 1
+    let operator = t.sibling(left)
+    if operator == NONE { return false }
+    let right = t.sibling(operator)
+    right != NONE && t.is_const_expression(left, top, local) && t.is_const_expression(right, top, local)
+}

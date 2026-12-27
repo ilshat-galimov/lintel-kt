@@ -1,0 +1,94 @@
+namespace bloodlint
+
+fn magic(option: str, src: str) -> str needs { Ktp } {
+    lines_with("style:\n  MagicNumber:\n    $option\n", src, R_MAGIC_NUMBER)
+}
+
+test "MagicNumber" {
+    provide { Ktp } {
+        assert lines("fun f() {\n    g(5)\n    g(-0)\n    g(0xFF)\n}\n", R_MAGIC_NUMBER) == "2;3;4;"
+        // `0x1F` loses its `f` suffix and reads as 1; negative hex and unsigned never parse.
+        assert lines("fun f() {\n    g(0x1F, -1, 2.0f, 5u, -0x5, 0xF)\n}\n", R_MAGIC_NUMBER) == ""
+        assert lines("fun f(a: Int = 5) = 6\nconst val C = 7\nfun g(x: Int) { if (x > 0) return 8 }\n", R_MAGIC_NUMBER) == ""
+        assert magic("ignoreNumbers: ['5']", "fun f() { g(5) }\n") == ""
+        assert magic("ignoreHashCodeFunction: false", "override fun hashCode() = 31 * 7\n") == "1;1;"
+        assert magic("ignorePropertyDeclaration: true", "val a = 5\n") == ""
+        assert magic("ignoreLocalVariableDeclaration: true", "fun f() { val a = 5 }\n") == ""
+        assert magic("ignoreConstantDeclaration: false", "const val C = 7\n") == "1;"
+        assert magic("ignoreCompanionObjectPropertyDeclaration: false", "class A { companion object { val a = 5 } }\n") == "1;"
+        assert magic("ignoreAnnotation: true", "@A(5) class B\n") == ""
+        assert magic("ignoreNamedArgument: false", "fun f() { g(a = 5) }\n") == "1;"
+        assert magic("ignoreEnums: true", "enum class E(a: Int) { X(5) }\n") == ""
+        assert magic("ignoreRanges: true", "fun f() { g(5..9, 3 until 8) }\n") == ""
+        assert magic("ignoreExtensionFunctions: false", "fun f() { g(5.seconds) }\n") == "1;"
+    }
+}
+
+test "UnusedParameter" {
+    provide { Ktp } {
+        assert lines("fun f(a: Int) {}\n", R_UNUSED_PARAMETER) == "1;"
+        assert lines("fun f(a: Int) { g(a = 1) }\n", R_UNUSED_PARAMETER) == "1;"
+        assert lines("fun f(to: Int, ignored: Int) { x to y }\nopen fun g(a: Int) {}\n", R_UNUSED_PARAMETER) == ""
+        assert lines("@Suppress(\"UNUSED_PARAMETER\")\nfun f(a: Int) {}\n", R_UNUSED_PARAMETER) == ""
+        assert lines("@Suppress(\"unused\")\nfun f(a: Int) {}\n", R_UNUSED_PARAMETER) == ""
+        assert lines_with("style:\n  UnusedParameter:\n    allowedNames: 'a'\n", "fun f(a: Int) {}\n", R_UNUSED_PARAMETER) == ""
+    }
+}
+
+test "UnusedPrivateMember" {
+    provide { Ktp } {
+        assert lines("private fun f() {}\n", R_UNUSED_PRIVATE_MEMBER) == "1;"
+        assert lines("private fun f() {}\nfun g() = ::f\nprivate fun get(i: Int) = i\nfun h() = x[0]\n", R_UNUSED_PRIVATE_MEMBER) == ""
+        assert lines_with("style:\n  UnusedPrivateMember:\n    allowedNames: 'f'\n", "private fun f() {}\n", R_UNUSED_PRIVATE_MEMBER) == ""
+    }
+}
+
+test "UnusedPrivateProperty" {
+    provide { Ktp } {
+        assert lines("private val a = 1\nclass B(c: Int)\nfun f() { for (i in x) {} }\n", R_UNUSED_PRIVATE_PROPERTY) == "1;2;3;"
+        assert lines("private val a = 1\nval b = a\ndata class D(private val c: Int)\nprivate val _ = 1\n", R_UNUSED_PRIVATE_PROPERTY) == ""
+        // The body the grammar reads as a lambda still holds members.
+        assert lines("class A(d: T) : I by d {\n    val q = 2\n}\n", R_UNUSED_PRIVATE_PROPERTY) == ""
+        assert lines("class B : I by foo(bar {\n    val q = 1\n})\n", R_UNUSED_PRIVATE_PROPERTY) == "2;"
+        assert lines("@Suppress(\"UnusedPrivateMember\")\nprivate val a = 1\n", R_UNUSED_PRIVATE_PROPERTY) == ""
+        assert lines_with("style:\n  UnusedPrivateProperty:\n    allowedNames: 'a'\n", "private val a = 1\n", R_UNUSED_PRIVATE_PROPERTY) == ""
+    }
+}
+
+test "UnusedPrivateClass" {
+    provide { Ktp } {
+        assert lines("private class A\n", R_UNUSED_PRIVATE_CLASS) == "1;"
+        assert lines("private class A\nval x: List<List<A>?> = l\n", R_UNUSED_PRIVATE_CLASS) == "1;"
+        assert lines("private class A\nval x: List<A> = l\nprivate class B\nfun f() = B.g()\n", R_UNUSED_PRIVATE_CLASS) == ""
+    }
+}
+
+test "UseArrayLiteralsInAnnotations" {
+    provide { Ktp } {
+        assert lines("@A(arrayOf(1))\nclass B\nannotation class C(val a: IntArray = intArrayOf())\n", R_USE_ARRAY_LITERALS_IN_ANNOTATIONS) == "1;3;"
+        assert lines("@A([1], listOf(1))\nclass B(@A(arrayOf(1)) val a: IntArray = intArrayOf())\n", R_USE_ARRAY_LITERALS_IN_ANNOTATIONS) == ""
+    }
+}
+
+test "UseCheckOrError and UseRequire" {
+    provide { Ktp } {
+        assert lines("fun f() { throw IllegalStateException(\"a\") }\n", R_USE_CHECK_OR_ERROR) == "1;"
+        assert lines("fun f() { x.map { throw IllegalStateException() } }\nfun g() { throw IllegalStateException(e) }\n", R_USE_CHECK_OR_ERROR) == ""
+        assert lines("fun f() { if (a) throw IllegalArgumentException() }\n", R_USE_REQUIRE) == "1;"
+        assert lines("fun f() { throw IllegalArgumentException() }\nfun g() { when (a) { 1 -> throw IllegalArgumentException() } }\n", R_USE_REQUIRE) == ""
+    }
+}
+
+test "UtilityClassWithPublicConstructor" {
+    provide { Ktp } {
+        assert lines("class A { companion object }\nopen class B private constructor() { companion object }\n", R_UTILITY_CLASS_WITH_PUBLIC_CONSTRUCTOR) == "1;2;"
+        assert lines("class A private constructor() { companion object }\nclass B { val x = 1\n companion object }\n", R_UTILITY_CLASS_WITH_PUBLIC_CONSTRUCTOR) == ""
+    }
+}
+
+test "UnnecessaryInheritance" {
+    provide { Ktp } {
+        assert lines("class A : Any()\nobject B : Object()\n", R_UNNECESSARY_INHERITANCE) == "1;2;"
+        assert lines("class A : kotlin.Any()\nclass B { class C : Any() }\n", R_UNNECESSARY_INHERITANCE) == ""
+    }
+}

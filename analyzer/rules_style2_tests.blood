@@ -1,0 +1,161 @@
+namespace bloodlint
+
+/// "line:column message;" per finding of `rule` in `src` under the config `yaml`.
+fn detailed(yaml: str, src: str, rule: u8) -> str needs { Ktp } {
+    let run = run_with(yaml, false, Set.new<str>())
+    let out = ""
+    for f in findings_in(run, src, "/p/src/main/A.kt") {
+        if f.rule == rule { out.push("${f.line}:${f.column} ${f.message};") }
+    }
+    out
+}
+
+fn style_rule(name: str, options: str) -> str { "style:\n  $name:\n    active: true\n$options" }
+
+test "DestructuringDeclarationWithTooManyEntries" {
+    provide { Ktp } {
+        let r = R_DESTRUCTURING_DECLARATION_WITH_TOO_MANY_ENTRIES
+        assert detailed("", "val (a, b, c, d) = x\n", r) == "1:1 The destructuring declaration contains 4 but only 3 are allowed.;"
+        assert lines("val (a, b, c) = x\n", r) == ""
+        assert lines(in_fun("for ((a, b, c, d) in x) {}\n    y.map { (a, b, c, d) -> a }"), r) == "2;3;"
+        let two = style_rule("DestructuringDeclarationWithTooManyEntries", "    maxDestructuringEntries: 2\n")
+        assert lines_with(two, "val (a, b, c) = x\n", r) == "1;"
+    }
+}
+
+test "EqualsNullCall" {
+    provide { Ktp } {
+        assert lines(in_fun("a.equals(null)\n    equals(null)"), R_EQUALS_NULL_CALL) == "2;3;"
+        assert lines(in_fun("a.equals(b)\n    a.equals(null, 1)\n    a.same(null)"), R_EQUALS_NULL_CALL) == ""
+    }
+}
+
+test "ExplicitItLambdaParameter" {
+    provide { Ktp } {
+        let r = R_EXPLICIT_IT_LAMBDA_PARAMETER
+        assert detailed("", "val f = { it: Int -> it }\n", r) == "1:9 This explicit usage of `it` as the lambda parameter name can be omitted.;"
+        assert detailed("", "val f = { it, a -> it }\n", r) == "1:9 `it` should not be used as name for a lambda parameter.;"
+        assert lines("val f = { a: Int -> it }\nval g = { it }\n", r) == ""
+    }
+}
+
+test "ForbiddenComment: defaults, comment kinds and KDoc sections" {
+    provide { Ktp } {
+        let r = R_FORBIDDEN_COMMENT
+        assert detailed("", "// TODO: x\n", r) == "1:1 Forbidden TODO todo marker in comment, please do the changes.;"
+        assert lines("/* a\n * FIXME: b\n */\n/** STOPSHIP: */\nval a = 1\n", r) == "1;4;"
+        assert lines("// todo: x\n/** @param a TODO: in a tag */\nfun f(a: Int) = a\n", r) == ""
+        assert detailed("", "/**\n * TODO: x\n * @property a TODO: y\n */\nclass A(val a: Int)\n", r).starts_with("2:2 ")
+        assert lines("@Suppress(\"ForbiddenComment\")\nclass A {\n    // TODO: x\n}\n// TODO: y\n@Suppress(\"ForbiddenComment\")\nfun f() = g()\n", r) == ""
+    }
+}
+
+test "ForbiddenComment: options" {
+    provide { Ktp } {
+        let r = R_FORBIDDEN_COMMENT
+        let plain = style_rule("ForbiddenComment", "    comments: ['^bad']\n")
+        assert detailed(plain, "// bad\n// not bad\n// TODO:\n", r) == "1:1 This comment contains '^bad' that has been defined as forbidden.;"
+        // MULTILINE and DOT_MATCHES_ALL.
+        let across = style_rule("ForbiddenComment", "    comments:\n      - value: 'one.^two'\n        reason: 'why'\n")
+        assert detailed(across, "/*\n one\ntwo\n */\n", r) == "1:1 why;"
+        let values = style_rule("ForbiddenComment", "    comments: []\n    values: ['Hack']\n")
+        assert detailed(values, "// a HACK here\n", r) == "1:1 This comment contains 'Hack' that has been defined as forbidden.;"
+        let custom = style_rule("ForbiddenComment", "    values: ['hack']\n    customMessage: 'no'\n")
+        assert detailed(custom, "// hack\n", r) == "1:1 no;"
+        let allowed = style_rule("ForbiddenComment", "    allowedPatterns: 'JIRA-[0-9]+'\n")
+        assert lines_with(allowed, "// TODO: JIRA-1\n// TODO: x\n", r) == "2;"
+    }
+}
+
+test "FunctionOnlyReturningConstant" {
+    provide { Ktp } {
+        let r = R_FUNCTION_ONLY_RETURNING_CONSTANT
+        assert detailed("", "fun f() = null\n", r) == "1:5 f is returning a constant. Prefer declaring a constant instead.;"
+        assert lines("fun f(): Int {\n    // c\n    return 1\n}\nfun g() = \"a\"\n", r) == "1;5;"
+        assert lines("fun f() = \"a$$x\"\nfun g() = -1\nfun h(): Int { a(); return 1 }\nopen fun i() = 1\ninterface I { fun j() = 1 }\nactual fun k() = 1\n", r) == ""
+        let name = "FunctionOnlyReturningConstant"
+        assert lines_with(style_rule(name, "    ignoreOverridableFunction: false\n"), "open fun i() = 1\ninterface I { fun j() = 1 }\n", r) == "1;2;"
+        assert lines_with(style_rule(name, "    ignoreActualFunction: false\n"), "actual fun k() = 1\n", r) == "1;"
+        assert lines_with(style_rule(name, "    excludedFunctions: ['get*']\n"), "fun getA() = 1\nfun b() = 1\n", r) == "2;"
+        assert lines_with(style_rule(name, "    excludeAnnotatedFunction: ['dagger.Provides']\n"), "import dagger.Provides\n@Provides\nfun a() = 1\nfun b() = 1\n", r) == "4;"
+    }
+}
+
+test "LoopWithTooManyJumpStatements" {
+    provide { Ktp } {
+        let r = R_LOOP_WITH_TOO_MANY_JUMP_STATEMENTS
+        assert lines(in_fun("for (x in y) { if (a) break\n    if (b) continue }"), r) == "2;"
+        assert lines(in_fun("while (a) { if (b) break\n    for (x in y) { continue } }\n    do { x.map { break } } while (a)"), r) == ""
+        let two = style_rule("LoopWithTooManyJumpStatements", "    maxJumpCount: 2\n")
+        assert lines_with(two, in_fun("for (x in y) { if (a) break\n    if (b) continue }"), r) == ""
+    }
+}
+
+test "MayBeConst" {
+    provide { Ktp } {
+        let r = R_MAY_BE_CONST
+        assert detailed("", "val a = \"x\"\n", r) == "1:5 a can be a `const val`.;"
+        assert lines("const val A = 1\nval b = A + (2 * A)\nobject O { @JvmField val c = true }\n", r) == "2;3;"
+        assert lines("var a = 1\nval b = null\nval c = -1\nval d = \"$$a\"\nclass C { val e = 1 }\nval f = object { val g = 1 }\n@Ann val h = 1\nfun i() { val j = 1 }\nval k = 1\n    get() = field\n", r) == ""
+    }
+}
+
+test "ModifierOrder" {
+    provide { Ktp } {
+        let r = R_MODIFIER_ORDER
+        assert detailed("", "lateinit private var a: A\n", r) == "1:1 Modifier order should be: private lateinit;"
+        assert detailed("", "class A { data companion object }\n", r) == "1:11 Modifier order should be: companion data;"
+        assert lines("private lateinit var a: A\nprivate data class B(private vararg val x: Int)\npublic enum class C\n", r) == ""
+    }
+}
+
+test "NestedClassesVisibility" {
+    provide { Ktp } {
+        let r = R_NESTED_CLASSES_VISIBILITY
+        assert lines("internal class A {\n    public class B\n    public object O\n}\n", r) == "2;3;"
+        assert lines("internal class A {\n    class B\n    public enum class E\n    public companion object\n}\nclass C { public class D }\ninternal interface I { public class J }\n", r) == ""
+    }
+}
+
+test "NewLineAtEndOfFile" {
+    provide { Ktp } {
+        let r = R_NEW_LINE_AT_END_OF_FILE
+        assert detailed("", "val a = 1\nval bb = 2", r) == "2:11 The file /p/src/main/A.kt is not ending with a new line.;"
+        assert lines("val a = 1\n", r) == ""
+        assert lines("", r) == ""
+        assert lines("@file:Suppress(\"NewLineAtEndOfFile\")\nval a = 1", r) == ""
+    }
+}
+
+test "OptionalAbstractKeyword" {
+    provide { Ktp } {
+        let r = R_OPTIONAL_ABSTRACT_KEYWORD
+        assert lines("abstract interface I {\n    abstract fun f()\n    abstract val a: Int\n}\n", r) == "1;2;3;"
+        assert lines("interface I { fun f() }\nabstract class A { abstract fun f() }\n", r) == ""
+    }
+}
+
+test "ProtectedMemberInFinalClass" {
+    provide { Ktp } {
+        let r = R_PROTECTED_MEMBER_IN_FINAL_CLASS
+        assert lines("class A protected constructor() {\n    protected val a = 1\n    protected companion object\n}\n", r) == "1;2;3;3;"
+        assert lines("open class A { protected val a = 1 }\nclass B { override protected fun f() {}\n    protected fun finalize() {}\n    var x = 1\n        protected set }\n", r) == ""
+    }
+}
+
+test "SafeCast" {
+    provide { Ktp } {
+        let r = R_SAFE_CAST
+        assert lines(in_fun("if (a is B) a else null\n    if (a !is B) null else { a }"), r) == "2;3;"
+        assert lines(in_fun("if (a is B) b else null\n    if (a is B) a\n    if (x) { if (a is B) a else null }"), r) == ""
+    }
+}
+
+test "SerialVersionUIDInSerializableClass" {
+    provide { Ktp } {
+        let r = R_SERIAL_VERSION_U_I_D_IN_SERIALIZABLE_CLASS
+        assert detailed("", "class A : Serializable\n", r) == "1:7 The class A implements the `Serializable` interface and should thus define a `serialVersionUID`.;"
+        assert lines("object O : Serializable {\n    const val serialVersionUID = 1L\n}\n", r) == "2;"
+        assert lines("class A : Serializable {\n    companion object { private const val serialVersionUID = -1L }\n}\ninterface I : Serializable\nclass B : java.io.Serializable\n", r) == ""
+    }
+}

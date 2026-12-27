@@ -1,0 +1,50 @@
+namespace bloodlint
+
+fn equals_of(body: str) -> str { "class A {\n    override fun equals(other: Any?): Boolean $body\n    override fun hashCode() = 1\n}\n" }
+
+test "equals rules" {
+    provide { Ktp } {
+        assert lines(equals_of("= true"), R_EQUALS_ALWAYS_RETURNS_TRUE_OR_FALSE) == "2;"
+        assert lines(equals_of("{ if (other == null) return false; return false }"), R_EQUALS_ALWAYS_RETURNS_TRUE_OR_FALSE) == "2;"
+        assert lines(equals_of("{ if (other == null) return true; return false }"), R_EQUALS_ALWAYS_RETURNS_TRUE_OR_FALSE) == ""
+        assert lines(equals_of("= this === other"), R_EQUALS_ALWAYS_RETURNS_TRUE_OR_FALSE) == ""
+        assert lines("class A {\n    override fun equals(other: Any?) = x\n}\ndata class B(val a: Int) {\n    override fun equals(other: Any?) = x\n}\n", R_EQUALS_WITH_HASH_CODE_EXIST) == "1;"
+        assert lines(equals_of("= x"), R_EQUALS_WITH_HASH_CODE_EXIST) == ""
+        assert lines("class A {\n    fun equals(other: A) = x\n    fun equals(a: A, b: A) = x\n}\ninterface I {\n    fun equals(other: I): Boolean\n}\n", R_WRONG_EQUALS_TYPE_PARAMETER) == "2;"
+    }
+}
+
+test "iterator rules" {
+    provide { Ktp } {
+        let bad = "class I : Iterator<Int> {\n    override fun hasNext() = next() > 0\n    override fun next() = 1\n}\n"
+        assert lines(bad, R_ITERATOR_HAS_NEXT_CALLS_NEXT_METHOD) == "1;"
+        assert lines(bad, R_ITERATOR_NOT_THROWING_NO_SUCH_ELEMENT_EXCEPTION) == "1;"
+        let good = "class I : Iterator<Int> {\n    override fun hasNext() = more\n    override fun next() = throw NoSuchElementException()\n}\n"
+        assert lines(good, R_ITERATOR_HAS_NEXT_CALLS_NEXT_METHOD) == ""
+        assert lines(good, R_ITERATOR_NOT_THROWING_NO_SUCH_ELEMENT_EXCEPTION) == ""
+    }
+}
+
+test "call rules" {
+    provide { Ktp } {
+        assert lines(in_fun("System.gc()\n    Runtime.getRuntime().gc()\n    other.gc()"), R_EXPLICIT_GARBAGE_COLLECTION_CALL) == "2;3;"
+        assert lines(in_fun("Integer(1).toString()\n    Integer(1).toInt()\n    f(Long(1).toString())"), R_UNNECESSARY_TEMPORARY_INSTANTIATION) == "2;"
+        assert lines(in_fun("String.format(\"%d\", 1)\n    String.format(locale, \"%d\", 1)"), R_IMPLICIT_DEFAULT_LOCALE) == "2;"
+        assert lines(in_fun("(1..2).forEach {}\n    (0 until n).reversed().forEach {}\n    list.forEach {}\n    (1..2).map { }"), R_FOR_EACH_ON_RANGE) == "2;3;"
+        assert lines("fun f(vararg a: Int) {\n    g(*a)\n    g(*b)\n}\n", R_SPREAD_OPERATOR) == "3;"
+    }
+}
+
+test "InvalidRange" {
+    provide { Ktp } {
+        assert lines(in_fun("for (i in 2..1) {}\n    for (i in 1 downTo 2) {}\n    for (i in 1 until 1) {}\n    for (i in 1..<1) {}"), R_INVALID_RANGE) == "2;3;4;5;"
+        assert lines(in_fun("for (i in 1..1) {}\n    for (i in 2 downTo 1) {}\n    for (i in a..0) {}"), R_INVALID_RANGE) == ""
+    }
+}
+
+test "UselessPostfixExpression" {
+    provide { Ktp } {
+        assert lines(in_fun("var i = 0\n    i = i++\n    i = 1 + i--\n    j = i++\n    return i++"), R_USELESS_POSTFIX_EXPRESSION) == "3;4;6;"
+        assert lines("class A {\n    var i = 0\n    fun f() = 1\n    fun g(): Int { return i++ }\n}\n", R_USELESS_POSTFIX_EXPRESSION) == ""
+    }
+}

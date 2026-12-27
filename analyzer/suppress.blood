@@ -1,0 +1,139 @@
+namespace bloodlint
+
+// detekt's Suppressions.kt: the first Suppress/SuppressWarnings annotation of an element decides.
+
+fn Tree.is_suppression_name(t: Tree, user_type: u64) -> bool {
+    t.text_is(user_type, "Suppress") || t.text_is(user_type, "SuppressWarnings")
+}
+
+/// Drops every `(?i)detekt[.:]` and every `"`, in that order.
+fn normalize_id(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if i + 7 <= text.len() && (text.byte(i + 6) == 46u8 || text.byte(i + 6) == 58u8) && is_detekt_at(text, i) {
+            i += 7
+            continue
+        }
+        if text.byte(i) != 34u8 { out.push_byte(text.byte(i)) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_detekt_at(text: str, i: u64) -> bool {
+    let word = "detekt"
+    for k in 0..6u64 { if std.text.ascii_lower(text.byte(i + k)) != word.byte(k) { return false } }
+    true
+}
+
+fn RuleInfo.accepts(rule: RuleInfo, value: str) -> bool {
+    if value == rule.id || value == "ALL" || value == "all" || value == "All" { return true }
+    if value == rule.set { return true }
+    if value == "${rule.set}.${rule.id}" || value == "${rule.set}:${rule.id}" { return true }
+    for alias in rule.aliases { if value == alias { return true } }
+    false
+}
+
+/// Text of an annotation argument: the expression after an optional `name =` and `*`.
+fn Tree.argument_text(t: Tree, arg: u64) -> str {
+    let from = t.start(arg)
+    let c = arg + 1
+    while c < t.next(arg) {
+        if t.kind(c) == T_EQ || t.kind(c) == T_STAR {
+            let after = t.sibling(c)
+            if after != NONE { from = t.start(after) }
+        }
+        c = t.next(c)
+    }
+    std.text.from_utf8_lossy(t.src.view_of()[from..t.end(arg)])
+}
+
+/// Looks for a suppression entry in one annotation node. `false`: it has none. Otherwise its
+/// normalized argument values are appended to `ids`.
+fn Tree.suppression_values(t: Tree, ann: u64, mut ids: Vec<str>) -> bool {
+    let c = ann + 1
+    while c < t.next(ann) {
+        if t.kind(c) == K_USER_TYPE && t.is_suppression_name(c) { return true }
+        if t.kind(c) == K_CTOR_INVOCATION {
+            let name = t.child(c, K_USER_TYPE)
+            if name != NONE && t.is_suppression_name(name) {
+                let args = t.child(c, K_VALUE_ARGUMENTS)
+                if args == NONE { return true }
+                let a = args + 1
+                while a < t.next(args) {
+                    if t.kind(a) == K_VALUE_ARGUMENT { ids.push(normalize_id(t.argument_text(a))) }
+                    a = t.next(a)
+                }
+                return true
+            }
+        }
+        c = t.next(c)
+    }
+    false
+}
+
+/// The first suppression annotation in the direct children of `node` (and its modifiers).
+fn Tree.children_values(t: Tree, node: u64, mut ids: Vec<str>) -> bool {
+    let c = node + 1
+    while c < t.next(node) {
+        let k = t.kind(c)
+        if k == K_ANNOTATION {
+            if t.suppression_values(c, mut ids) { return true }
+        } else if k == K_MODIFIERS || k == K_PARAM_MODIFIERS && t.kind(node) != K_PARAMS {
+            if t.children_values(c, mut ids) { return true }
+        }
+        c = t.next(c)
+    }
+    false
+}
+
+fn names_any(rule: RuleInfo, ids: Vec<str>) -> bool {
+    for id in ids { if rule.accepts(id) { return true } }
+    false
+}
+
+fn Tree.node_suppresses(t: Tree, node: u64, rule: RuleInfo) -> bool {
+    let ids: Vec<str> = Vec.new<str>()
+    t.children_values(node, mut ids) && names_any(rule, ids)
+}
+
+/// Does the element `node` itself carry a suppression of `rule`?
+fn Tree.element_suppressed(t: Tree, node: u64, rule: RuleInfo) -> bool {
+    let k = t.kind(node)
+    // A catch_block's annotations belong to its parameter; the caller asks for them explicitly.
+    if k == K_CATCH || k == K_MODIFIERS || k == K_ANNOTATION || k == K_PARAM_MODIFIERS { return false }
+    if k == K_PARAM {
+        // `parameter_modifiers` is a preceding sibling here, a child in PSI.
+        let m = t.prev_sibling(node)
+        return m != NONE && t.kind(m) == K_PARAM_MODIFIERS && t.node_suppresses(m, rule)
+    }
+    if k == K_GETTER || k == K_SETTER {
+        // Accessors are siblings of their property here, children in PSI.
+        let p = t.prev_sibling(node)
+        while p != NONE && (t.kind(p) == K_GETTER || t.kind(p) == K_SETTER) { p = t.prev_sibling(p) }
+        if p != NONE && t.kind(p) == K_PROPERTY && t.node_suppresses(p, rule) { return true }
+    }
+    t.node_suppresses(node, rule)
+}
+
+/// The element or any ancestor below the file.
+fn Tree.suppressed(t: Tree, node: u64, rule: RuleInfo) -> bool {
+    let n = node
+    while n != NONE && t.kind(n) != K_SOURCE_FILE {
+        if t.element_suppressed(n, rule) { return true }
+        n = t.parent(n)
+    }
+    false
+}
+
+/// The ids of the file annotation that decides suppression for the whole file.
+fn Tree.file_suppressions(t: Tree) -> Vec<str> {
+    let ids: Vec<str> = Vec.new<str>()
+    let c: u64 = 1
+    while c < t.n {
+        if t.kind(c) == K_FILE_ANNOTATION && t.suppression_values(c, mut ids) { break }
+        c = t.next(c)
+    }
+    ids
+}

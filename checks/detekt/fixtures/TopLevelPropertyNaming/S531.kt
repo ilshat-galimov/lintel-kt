@@ -1,0 +1,10 @@
+val name = "Artur"
+val nAme8 = "Artur"
+private val _name = "Artur"
+val serialVersionUID = 42L
+val MY_NAME = "Artur"
+val MYNAME = "Artur"
+val MyNAME = "Artur"
+private val NAME = "Artur"
+val s_d_d_1 = listOf("")
+private val INTERNAL_VERSION = "1.0.0"

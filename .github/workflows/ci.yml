@@ -1,0 +1,89 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.23
+  TREE_SITTER_VERSION: 0.27.3
+
+jobs:
+  analyzer:
+    strategy:
+      matrix:
+        include:
+          # The oldest supported image, for the oldest glibc.
+          - { os: ubuntu-22.04, platform: linux-x86_64, cli: linux-x64, sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a }
+          - { os: macos-15, platform: macos-arm64, cli: macos-arm64, sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood and tree-sitter
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools/ts"; cd "$RUNNER_TEMP/tools"
+          curl -fsSLo blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.platform }}.tar.gz"
+          echo "${{ matrix.sha }}  blood.tgz" | shasum -a 256 -c -
+          mkdir blood; tar xzf blood.tgz -C blood
+          curl -fsSLo ts.zip "https://github.com/tree-sitter/tree-sitter/releases/download/v$TREE_SITTER_VERSION/tree-sitter-cli-${{ matrix.cli }}.zip"
+          unzip -q ts.zip -d ts
+          echo "BLOOD=$(find "$PWD/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_ENV"
+          echo "TREE_SITTER=$(find "$PWD/ts" -name 'tree-sitter*' -type f | head -1)" >> "$GITHUB_ENV"
+      - run: chmod +x "$TREE_SITTER" && ./build.sh
+      - run: cd analyzer && "$BLOOD" test
+      - run: checks/detekt/check.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: out/native
+
+  plugin:
+    needs: analyzer
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: out/native
+      - run: chmod +x out/native/*/blood-lint
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew check requireBinaries :plugin:jar
+      - if: matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-jar
+          path: plugin/build/libs/*.jar
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: plugin
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: out/native
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew publishPlugins -PreleaseVersion="${GITHUB_REF_NAME#v}"
+        env:
+          GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PUBLISH_KEY }}
+          GRADLE_PUBLISH_SECRET: ${{ secrets.GRADLE_PUBLISH_SECRET }}

@@ -1,0 +1,3 @@
+interface MethodNameEqualsInterfaceName {
+    fun MethodNameEqualsInterfaceName() {}
+}

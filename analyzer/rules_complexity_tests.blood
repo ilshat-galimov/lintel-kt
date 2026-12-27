@@ -1,0 +1,77 @@
+namespace bloodlint
+
+test "CyclomaticComplexMethod" {
+    provide { Ktp } {
+        let fourteen = repeated("    if (a) b()\n", 14)
+        assert lines("fun f() {\n$fourteen}\n", R_CYCLOMATIC_COMPLEX_METHOD) == "1;"
+        assert lines("fun f() {\n${repeated("    if (a) b()\n", 13)}}\n", R_CYCLOMATIC_COMPLEX_METHOD) == ""
+        assert lines("val o = object : X {\n    fun f() {\n$fourteen    }\n}\n", R_CYCLOMATIC_COMPLEX_METHOD) == ""
+        assert lines("@Suppress(\"ComplexMethod\")\nfun f() {\n$fourteen}\n", R_CYCLOMATIC_COMPLEX_METHOD) == ""
+    }
+}
+
+test "LongMethod" {
+    provide { Ktp } {
+        // `{` and `}` count as lines of the body.
+        let body = repeated("    b()\n", 58)
+        assert lines("fun f() {\n$body}\n", R_LONG_METHOD) == "1;"
+        assert lines("fun f() {\n${repeated("    b()\n", 57)}    // c\n\n}\n", R_LONG_METHOD) == ""
+    }
+}
+
+test "LargeClass" {
+    provide { Ktp } {
+        let body = repeated("    val a = 1\n", 598)
+        assert lines("class A {\n$body}\n", R_LARGE_CLASS) == "1;"
+        assert lines("class A {\n${repeated("    val a = 1\n", 597)}}\n", R_LARGE_CLASS) == ""
+        assert lines("class A {\n    class B {\n$body    }\n}\n", R_LARGE_CLASS) == "2;"
+    }
+}
+
+test "LongParameterList" {
+    provide { Ktp } {
+        let src = "fun f(a: A, b: A, c: A, d: A, e: A, g: A = x) {}\n"
+        assert lines(src, R_LONG_PARAMETER_LIST) == "1;"
+        let ignoring = "complexity:\n  LongParameterList:\n    ignoreDefaultParameters: true\n"
+        assert lines_with(ignoring, src, R_LONG_PARAMETER_LIST) == ""
+        assert lines("data class A(val a: A, val b: A, val c: A, val d: A, val e: A, val f: A, val g: A)\n", R_LONG_PARAMETER_LIST) == ""
+        assert lines("class A(val a: A, val b: A, val c: A, val d: A, val e: A, val f: A)\n", R_LONG_PARAMETER_LIST) == ""
+    }
+}
+
+test "TooManyFunctions" {
+    provide { Ktp } {
+        let eleven = repeated("    fun a() = 1\n", 11)
+        assert lines("class A {\n$eleven}\n", R_TOO_MANY_FUNCTIONS) == "1;"
+        assert lines("package p\n${repeated("fun a() = 1\n", 11)}", R_TOO_MANY_FUNCTIONS) == "1;"
+        assert lines("class A {\n${repeated("    fun a() = 1\n", 10)}}\n", R_TOO_MANY_FUNCTIONS) == ""
+        assert lines_at("", "class A {\n$eleven}\n", "/p/src/test/A.kt", R_TOO_MANY_FUNCTIONS) == ""
+    }
+}
+
+test "ComplexCondition" {
+    provide { Ktp } {
+        assert lines("fun f() {\n    if (a && b && c && d) {}\n}\n", R_COMPLEX_CONDITION) == "2;"
+        assert lines("fun f() {\n    if (a && b && c) {}\n    val x = a && b && c && d\n}\n", R_COMPLEX_CONDITION) == ""
+    }
+}
+
+test "NestedBlockDepth" {
+    provide { Ktp } {
+        assert lines("fun f() {\n    if (a) { for (x in y) { while (b) { x.let { } } } }\n}\n", R_NESTED_BLOCK_DEPTH) == "1;"
+        assert lines("fun f() {\n    if (a) { } else if (b) { } else if (c) { for (x in y) { } }\n}\n", R_NESTED_BLOCK_DEPTH) == ""
+        // A chain is not nesting: the receiver is outside the call.
+        assert lines("fun f() = a.let { }.let { }.let { }.let { }.let { }\n", R_NESTED_BLOCK_DEPTH) == ""
+    }
+}
+
+test "LongParameterList prints whole types" {
+    provide { Ktp } {
+        let run = run_with("", true, Set.new<str>())
+        let src = "fun f(a: Int, b: Int, c: Int, d: Int, e: Int, g: suspend () -> Unit = {}) { a() }\n"
+        let found = findings_in(run, src, "/r/A.kt")
+        let hit = false
+        for x in found { if x.message.contains("g: suspend () -> Unit)") { hit = true } }
+        assert hit
+    }
+}

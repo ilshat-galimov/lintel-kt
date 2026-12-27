@@ -1,0 +1,45 @@
+namespace bloodlint
+
+fn in_fun(body: str) -> str { "fun f() {\n    $body\n}\n" }
+
+test "empty blocks: hit and near miss per rule" {
+    provide { Ktp } {
+        assert lines(in_fun("try { a() } catch (e: X) {}"), R_EMPTY_CATCH_BLOCK) == "2;"
+        assert lines(in_fun("try { a() } catch (ignored: X) {}"), R_EMPTY_CATCH_BLOCK) == ""
+        assert lines("class A {}\n", R_EMPTY_CLASS_BLOCK) == "1;"
+        assert lines("class A { /* c */ }\nval o = object : B {}\n", R_EMPTY_CLASS_BLOCK) == ""
+        assert lines("class A()\n", R_EMPTY_DEFAULT_CONSTRUCTOR) == "1;"
+        assert lines("class A private constructor()\nclass B() { constructor(a: Int) : this() }\n", R_EMPTY_DEFAULT_CONSTRUCTOR) == ""
+        assert lines(in_fun("do {} while (a)"), R_EMPTY_DO_WHILE_BLOCK) == "2;"
+        assert lines(in_fun("do { b() } while (a)"), R_EMPTY_DO_WHILE_BLOCK) == ""
+        assert lines(in_fun("if (a) { b() } else {}"), R_EMPTY_ELSE_BLOCK) == "2;"
+        assert lines(in_fun("if (a) b();"), R_EMPTY_ELSE_BLOCK) == "2;"
+        assert lines(in_fun("if (a) b()"), R_EMPTY_ELSE_BLOCK) == ""
+        assert lines(in_fun("try { } finally {}"), R_EMPTY_FINALLY_BLOCK) == "2;"
+        assert lines(in_fun("try { } finally { b() }"), R_EMPTY_FINALLY_BLOCK) == ""
+        assert lines(in_fun("for (x in y) {}"), R_EMPTY_FOR_BLOCK) == "2;"
+        assert lines(in_fun("for (x in y) { b() }"), R_EMPTY_FOR_BLOCK) == ""
+        assert lines(in_fun("if (a) {}"), R_EMPTY_IF_BLOCK) == "2;"
+        assert lines(in_fun("if (a);"), R_EMPTY_IF_BLOCK) == "2;"
+        assert lines(in_fun("if (a) ;\n    else b()"), R_EMPTY_IF_BLOCK) == ""
+        assert lines("class A { init {} }\n", R_EMPTY_INIT_BLOCK) == "1;"
+        assert lines("class A { init { b() } }\n", R_EMPTY_INIT_BLOCK) == ""
+        assert lines("\n\n", R_EMPTY_KT_FILE) == "1;"
+        assert lines("package a\n", R_EMPTY_KT_FILE) == ""
+        assert lines("class A { constructor() {} }\n", R_EMPTY_SECONDARY_CONSTRUCTOR) == "1;"
+        assert lines("class A { constructor() { b() } }\n", R_EMPTY_SECONDARY_CONSTRUCTOR) == ""
+        assert lines(in_fun("try {} catch (e: X) { b() }"), R_EMPTY_TRY_BLOCK) == "2;"
+        assert lines(in_fun("try { b() } catch (e: X) {}"), R_EMPTY_TRY_BLOCK) == ""
+        assert lines(in_fun("when (a) {}"), R_EMPTY_WHEN_BLOCK) == "2;"
+        assert lines(in_fun("when (a) { else -> {} }"), R_EMPTY_WHEN_BLOCK) == ""
+        assert lines(in_fun("while (a) {}"), R_EMPTY_WHILE_BLOCK) == "2;"
+        assert lines(in_fun("while (a) { b() }"), R_EMPTY_WHILE_BLOCK) == ""
+    }
+}
+
+test "EmptyFunctionBlock: comments, open and interface functions" {
+    provide { Ktp } {
+        assert lines("fun f() {\n}\nclass A { override fun g() {} }\n", R_EMPTY_FUNCTION_BLOCK) == "1;3;"
+        assert lines("fun f() { /* why */ }\nfun g() {\n    /** kdoc is a child */\n}\nopen class A { open fun h() {} }\ninterface I { fun i() {} }\n", R_EMPTY_FUNCTION_BLOCK) == ""
+    }
+}

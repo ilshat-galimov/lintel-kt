@@ -1,0 +1,788 @@
+namespace bloodlint
+
+// Rules of the style (first half) sets. List every ported rule in `style_implemented`.
+
+fn style_implemented(mut out: Vec<u8>) {
+    out.push(R_MAGIC_NUMBER)
+    out.push(R_UNNECESSARY_INHERITANCE)
+    out.push(R_UNUSED_PARAMETER)
+    out.push(R_UNUSED_PRIVATE_CLASS)
+    out.push(R_UNUSED_PRIVATE_MEMBER)
+    out.push(R_UNUSED_PRIVATE_PROPERTY)
+    out.push(R_USE_ARRAY_LITERALS_IN_ANNOTATIONS)
+    out.push(R_USE_CHECK_OR_ERROR)
+    out.push(R_USE_REQUIRE)
+    out.push(R_UTILITY_CLASS_WITH_PUBLIC_CONSTRUCTOR)
+}
+
+fn style_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    magic_number(run, f, mut out)
+    unnecessary_inheritance(run, f, mut out)
+    array_literals(run, f, mut out)
+    throw_rules(run, f, mut out)
+    utility_class(run, f, mut out)
+    unused_rules(run, f, mut out)
+}
+
+// ---- MagicNumber
+
+fn is_number_literal(k: u16) -> bool {
+    k == K_INTEGER_LITERAL || k == K_LONG_LITERAL || k == K_HEX_LITERAL || k == K_BIN_LITERAL ||
+        k == K_REAL_LITERAL || k == K_UNSIGNED_LITERAL
+}
+
+/// Lower case, no `_`, and one trailing `l`, `d` and `f` dropped, in that order.
+fn normalize_number(raw: str) -> str {
+    let out = std.text.replace(lower_ascii(std.text.trim(raw)), "_", "")
+    for suffix in ["l", "d", "f"] {
+        if out.ends_with(suffix) { out = out[0u64..out.len() - 1].clone() }
+    }
+    out
+}
+
+/// `substring(2).toLong(radix)`.
+fn parse_radix(digits: str, radix: u64) -> Option<f64> {
+    let i: u64 = 0
+    let negative = false
+    if i < digits.len() && (digits.byte(0) == 45u8 || digits.byte(0) == 43u8) {
+        negative = digits.byte(0) == 45u8
+        i = 1
+    }
+    if i == digits.len() { return .None }
+    let value: u64 = 0
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 { b.to_u64() - 48 }
+            else if b >= 97u8 && b <= 122u8 { b.to_u64() - 87 }
+            else { 99 }
+        if d >= radix || value > (limit - d) / radix { return .None }
+        value = value * radix + d
+        i += 1
+    }
+    let out = value.to_f64()
+    .Some(if negative { 0.0 - out } else { out })
+}
+
+fn digits_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 { i += 1 }
+    i
+}
+
+/// Java's `toDouble` for decimal text, through the JSON number syntax.
+fn parse_decimal(s: str) -> Option<f64> {
+    let i: u64 = 0
+    let json = ""
+    if i < s.len() && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
+        if s.byte(i) == 45u8 { json.push("-") }
+        i += 1
+    }
+    let start = i
+    let whole_end = digits_end(s, i)
+    let fraction = ""
+    i = whole_end
+    if i < s.len() && s.byte(i) == 46u8 {
+        let end = digits_end(s, i + 1)
+        fraction = s[i + 1..end].clone()
+        i = end
+    }
+    if whole_end == start && fraction.is_empty() { return .None }
+    let exponent = ""
+    if i < s.len() && s.byte(i) == 101u8 {
+        let from = i + 1
+        if from < s.len() && (s.byte(from) == 45u8 || s.byte(from) == 43u8) { from += 1 }
+        let end = digits_end(s, from)
+        if end == from { return .None }
+        exponent = s[i..end].clone()
+        i = end
+    }
+    if i != s.len() { return .None }
+    let first = start
+    while first + 1 < whole_end && s.byte(first) == 48u8 { first += 1 }
+    if first == whole_end { json.push("0") } else { json.push(s[first..whole_end].clone()) }
+    if !fraction.is_empty() { json.push(".$fraction") }
+    json.push(exponent)
+    json_number(json)
+}
+
+fn json_number(text: str) -> Option<f64> {
+    try {
+        let value = std.json.Value.parse(text)?
+        value.as_f64()
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_number(raw: str) -> Option<f64> {
+    let s = normalize_number(raw)
+    if s.starts_with("0x") { return parse_radix(s[2u64..s.len()].clone(), 16) }
+    if s.starts_with("0b") { return parse_radix(s[2u64..s.len()].clone(), 2) }
+    parse_decimal(s)
+}
+
+/// `Double.equals`: unlike `==`, it tells `-0.0` from `0.0`.
+fn same_double(a: f64, b: f64) -> bool {
+    a == b && (a != 0.0 || (1.0 / a > 0.0) == (1.0 / b > 0.0))
+}
+
+fn Tree.is_unary_minus(t: Tree, i: u64) -> bool { t.kind(i) == K_PREFIX_EXPRESSION && t.kind(i + 1) == T_MINUS }
+
+fn Tree.is_property_node(t: Tree, i: u64) -> bool {
+    let k = t.kind(i)
+    (k == K_PROPERTY || k == K_WHEN_SUBJECT) && t.child(i, K_VARIABLE_DECLARATION) != NONE
+}
+
+/// The `ignore*` options of MagicNumber that look at the ancestors of the constant.
+fn Tree.magic_ignored(t: Tree, conf: Conf, constant: u64) -> bool {
+    let property = NONE
+    let object = NONE
+    let function = NONE
+    let argument = NONE
+    let annotated = false
+    let entry = false
+    let n = constant
+    while n != NONE {
+        let k = t.kind(n)
+        if property == NONE && t.is_property_node(n) { property = n }
+        if object == NONE && (k == K_OBJECT || k == K_COMPANION || k == K_OBJECT_LITERAL) { object = n }
+        if function == NONE && is_function(k) { function = n }
+        if argument == NONE && (k == K_VALUE_ARGUMENT || k == K_ANNOTATED_LAMBDA) { argument = n }
+        if k == K_ANNOTATION || k == K_FILE_ANNOTATION { annotated = true }
+        if k == K_ENUM_ENTRY { entry = true }
+        n = t.psi_parent(n)
+    }
+    if property != NONE {
+        let local = t.is_local_property(property)
+        if conf.magic_number_ignore_property_declaration && !local { return true }
+        if conf.magic_number_ignore_local_variable_declaration && local { return true }
+        if !local && conf.magic_number_ignore_constant_declaration && t.has_modifier(property, "const") { return true }
+        if !local && conf.magic_number_ignore_companion_object_property_declaration &&
+            object != NONE && t.kind(object) == K_COMPANION { return true }
+    }
+    if conf.magic_number_ignore_annotation && annotated { return true }
+    if conf.magic_number_ignore_hash_code_function && function != NONE && t.is_hash_code(function) { return true }
+    if conf.magic_number_ignore_enums && entry { return true }
+    if conf.magic_number_ignore_named_argument && argument != NONE && t.kind(argument) == K_VALUE_ARGUMENT &&
+        t.child(argument, T_EQ) != NONE { return true }
+    if conf.magic_number_ignore_ranges && t.is_range_operand(constant) { return true }
+    conf.magic_number_ignore_extension_functions && t.is_dot_qualified_receiver(constant)
+}
+
+fn Tree.is_hash_code(t: Tree, function: u64) -> bool {
+    if t.name(function) != "hashCode" || !t.is_override(function) || t.child(function, K_RECEIVER_TYPE) != NONE {
+        return false
+    }
+    let list = t.child(function, K_PARAMS)
+    list == NONE || t.parameters(list).is_empty()
+}
+
+fn Tree.is_range_operand(t: Tree, i: u64) -> bool {
+    let p = t.parent(i)
+    if t.kind(p) == K_RANGE_EXPRESSION { return t.child(p, T_RANGE) != NONE }
+    if t.kind(p) != K_INFIX_EXPRESSION { return false }
+    let name = t.child(p, K_SIMPLE_ID)
+    name != NONE && (t.text_is(name, "downTo") || t.text_is(name, "until") || t.text_is(name, "step"))
+}
+
+/// Is the parent of `i` a dot qualified expression?
+fn Tree.is_dot_qualified_receiver(t: Tree, i: u64) -> bool {
+    let p = t.parent(i)
+    if t.kind(p) != K_NAVIGATION || i != p + 1 { return false }
+    let suffix = t.child(p, K_NAV_SUFFIX)
+    suffix != NONE && t.kind(suffix + 1) == T_DOT
+}
+
+/// Is the constant what a function returns: `= 1`, or the only thing next to `return`?
+fn Tree.is_returned_constant(t: Tree, i: u64) -> bool {
+    let p = t.parent(i)
+    if t.kind(p) == K_FUN_BODY { return is_function(t.kind(t.parent(p))) }
+    if t.kind(p) != K_JUMP || t.kind(p + 1) != T_RETURN && t.kind(p + 1) != T_RETURN_AT { return false }
+    let holder = t.parent(p)
+    let k = t.kind(holder)
+    if k == K_STATEMENTS {
+        let outer = t.parent(holder)
+        let count = t.statement_count(holder)
+        let c = outer + 1
+        while c < t.next(outer) {
+            if c != holder && t.is_comment(c) && t.is_block_child(c) { count += 1 }
+            c = t.next(c)
+        }
+        return count == 1
+    }
+    if k == K_CONTROL_STRUCTURE_BODY {
+        // A `when` entry holds its conditions beside the expression; `else` is a bare keyword.
+        let owner = t.parent(holder)
+        return t.kind(owner) != K_WHEN_ENTRY || t.child(owner, K_WHEN_CONDITION) == NONE
+    }
+    k == K_PARENTHESIZED_EXPRESSION
+}
+
+/// Is the constant the default value of a function or constructor parameter?
+fn Tree.is_default_value(t: Tree, i: u64) -> bool {
+    let p = t.parent(i)
+    if t.kind(p) != K_PARAMS && t.kind(p) != K_CLASS_PARAM { return false }
+    let before = t.prev_sibling(i)
+    before != NONE && t.kind(before) == T_EQ
+}
+
+fn magic_number(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_MAGIC_NUMBER) { return }
+    let t = f.t
+    let ignored: Vec<f64> = Vec.new<f64>()
+    for text in run.conf.magic_number_ignore_numbers {
+        match parse_number(text) {
+            .Some(v) => ignored.push(v),
+            .None => {},
+        }
+    }
+    let i: u64 = 0
+    while i < t.n {
+        if !is_number_literal(t.kind(i)) {
+            i += 1
+            continue
+        }
+        let constant = i
+        i = t.next(i)
+        // An unsigned literal never parses.
+        if t.kind(constant) == K_UNSIGNED_LITERAL { continue }
+        let p = t.parent(constant)
+        let value = parse_number(t.text(if t.is_unary_minus(p) { p } else { constant }))
+        let number = match value {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let allowed = false
+        for v in ignored { if same_double(v, number) { allowed = true } }
+        if allowed || t.magic_ignored(run.conf, constant) || t.is_returned_constant(constant) ||
+            t.is_default_value(constant) { continue }
+        report(run, f, mut out, R_MAGIC_NUMBER, constant,
+            "This expression contains a magic number. Consider defining it to a well named constant.")
+    }
+}
+
+// ---- UnnecessaryInheritance
+
+fn unnecessary_inheritance(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_UNNECESSARY_INHERITANCE) { return }
+    let t = f.t
+    let i: u64 = 0
+    while i < t.n {
+        if !is_classlike(t.kind(i)) {
+            i += 1
+            continue
+        }
+        let c = i + 1
+        while c < t.next(i) {
+            if t.kind(c) == K_DELEGATION_SPECIFIER {
+                let parent_type = if t.text_is(c, "Any()") { "Any" } else if t.text_is(c, "Object()") { "Object" } else { "" }
+                if !parent_type.is_empty() {
+                    // detekt signs an object literal as the class declaration inside it.
+                    let from = if t.kind(i) == K_OBJECT_LITERAL { t.end(i) } else { t.start(t.name_spot(i)) }
+                    report_from(run, f, mut out, R_UNNECESSARY_INHERITANCE,
+                        Spot { pos: t.name_spot(i), end: t.end(i), sig: i, elem: i }, from,
+                        "Unnecessary inheritance of '$parent_type'.")
+                }
+            }
+            c = t.next(c)
+        }
+        // The visitor does not descend into a class or object.
+        i = t.next(i)
+    }
+}
+
+// ---- UseArrayLiteralsInAnnotations
+
+fn Tree.is_array_of_call(t: Tree, i: u64) -> bool {
+    if i == NONE || t.kind(i) != K_CALL || t.kind(i + 1) != K_SIMPLE_ID { return false }
+    let name = t.text(i + 1)
+    if !name.ends_with("rrayOf") { return false }
+    for prefix in ["a", "booleanA", "charA", "byteA", "shortA", "intA", "longA", "floatA", "doubleA", "ubyteA",
+        "ushortA", "uintA", "ulongA"] {
+        if name == "${prefix}rrayOf" { return true }
+    }
+    false
+}
+
+fn report_array_literal(run: Run, f: File, mut out: Vec<Finding>, node: u64) {
+    report(run, f, mut out, R_USE_ARRAY_LITERALS_IN_ANNOTATIONS, node,
+        "Array literals [...] should be preferred as they are more readable than `arrayOf(...)` expressions.")
+}
+
+fn array_literals(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_USE_ARRAY_LITERALS_IN_ANNOTATIONS) { return }
+    let t = f.t
+    let i: u64 = 0
+    while i < t.n {
+        let k = t.kind(i)
+        if k == K_PRIMARY_CTOR {
+            // Only annotation classes look at the constructor, and nothing below it is visited.
+            if t.has_modifier(t.parent(i), "annotation") {
+                for param in t.parameters(i) {
+                    let eq = t.child(param, T_EQ)
+                    if eq != NONE && t.is_array_of_call(t.sibling(eq)) { report_array_literal(run, f, mut out, t.sibling(eq)) }
+                }
+            }
+            i = t.next(i)
+            continue
+        }
+        if k == K_ANNOTATION || k == K_FILE_ANNOTATION {
+            let c = i + 1
+            while c < t.next(i) {
+                if t.kind(c) == K_CTOR_INVOCATION {
+                    for argument in t.value_arguments(c) {
+                        if t.is_array_of_call(t.argument_expression(argument)) {
+                            report_array_literal(run, f, mut out, argument)
+                        }
+                    }
+                }
+                c = t.next(c)
+            }
+            i = t.next(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+// ---- UseCheckOrError, UseRequire
+
+/// Does the call have no argument, or exactly one string literal?
+fn Tree.has_message_arguments(t: Tree, call: u64) -> bool {
+    let arguments = t.value_arguments(call)
+    let lambdas: u64 = if t.trailing_lambda(call) == NONE { 0 } else { 1 }
+    if arguments.len() + lambdas == 0 { return true }
+    if arguments.len() != 1 || lambdas != 0 { return false }
+    let e = t.argument_expression(arguments[0])
+    e != NONE && t.kind(e) == K_STRING
+}
+
+fn throw_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    let check = f.enabled(R_USE_CHECK_OR_ERROR)
+    let require = f.enabled(R_USE_REQUIRE)
+    if !check && !require { return }
+    let t = f.t
+    let i: u64 = 0
+    while i < t.n {
+        if t.kind(i) != K_JUMP || t.kind(i + 1) != T_THROW {
+            i += 1
+            continue
+        }
+        let throw = i
+        // Neither visitor descends into a `throw`.
+        i = t.next(i)
+        let call = t.first_psi_call(throw)
+        if call == NONE || t.kind(call + 1) == K_CALL { continue }
+        let name = t.call_name(call)
+        if name == NONE { continue }
+        let state = t.text_is(name, "IllegalStateException")
+        if !state && !t.text_is(name, "IllegalArgumentException") { continue }
+        let p = t.parent(throw)
+        let block = t.kind(p) == K_STATEMENTS
+        let alone = !block || t.statement_count(p) == 1
+        if state {
+            let lambda = block && alone && t.kind(t.parent(p)) == K_LAMBDA
+            if check && !lambda && t.has_message_arguments(call) {
+                report(run, f, mut out, R_USE_CHECK_OR_ERROR, throw,
+                    "Use check() or error() instead of throwing an IllegalStateException.")
+            }
+        } else if require && alone {
+            let body = if block { t.parent(p) } else { p }
+            if t.kind(body) == K_CONTROL_STRUCTURE_BODY && is_loop_or_if(t.kind(t.parent(body))) &&
+                t.has_message_arguments(call) {
+                report(run, f, mut out, R_USE_REQUIRE, throw,
+                    "Use require() instead of throwing an IllegalArgumentException.")
+            }
+        }
+    }
+}
+
+// ---- UtilityClassWithPublicConstructor
+
+/// Is the constructor visible to everyone? A constructor of a local class is not.
+fn Tree.is_public_constructor(t: Tree, class: u64, constructor: u64) -> bool {
+    !t.is_local_class(class) && !t.has_modifier(constructor, "private") && !t.has_modifier(constructor, "protected") &&
+        !t.has_modifier(constructor, "internal")
+}
+
+/// A body of one or more companion objects, with nothing else but constructors and `init` blocks.
+fn Tree.only_utility_members(t: Tree, body: u64, mut secondary: Vec<u64>) -> bool {
+    let companion = false
+    let other = false
+    let c = body + 1
+    while c < t.next(body) {
+        let k = t.kind(c)
+        if k == K_COMPANION { companion = true }
+        else if k == K_SECONDARY_CTOR { secondary.push(c) }
+        else if k != K_ANONYMOUS_INITIALIZER && k != T_LBRACE && k != T_RBRACE && k != T_SEMI && !t.is_comment(c) {
+            other = true
+        }
+        c = t.next(c)
+    }
+    companion && !other
+}
+
+fn Tree.takes_no_parameters(t: Tree, list: u64) -> bool { list == NONE || t.parameters(list).is_empty() }
+
+/// Is there a constructor without parameters of the wanted visibility?
+fn Tree.has_empty_constructor(t: Tree, class: u64, secondary: Vec<u64>, public: bool) -> bool {
+    let primary = t.child(class, K_PRIMARY_CTOR)
+    if primary != NONE { return t.is_public_constructor(class, primary) == public && t.parameters(primary).is_empty() }
+    if secondary.is_empty() { return true }
+    for c in secondary {
+        if t.is_public_constructor(class, c) == public && t.takes_no_parameters(t.child(c, K_PARAMS)) { return true }
+    }
+    false
+}
+
+fn utility_class(run: Run, f: File, mut out: Vec<Finding>) {
+    if !f.enabled(R_UTILITY_CLASS_WITH_PUBLIC_CONSTRUCTOR) { return }
+    let t = f.t
+    for i in 0..t.n {
+        if !is_class_node(t.kind(i)) || t.is_interface(i) || t.child(i, K_DELEGATION_SPECIFIER) != NONE ||
+            t.kind(i) == K_ENUM_ENTRY && t.child(i, K_VALUE_ARGUMENTS) != NONE ||
+            t.has_modifier(i, "annotation") || t.has_modifier(i, "sealed") { continue }
+        let body = t.class_body(i)
+        if body == NONE { continue }
+        let secondary: Vec<u64> = Vec.new<u64>()
+        if !t.only_utility_members(body, mut secondary) { continue }
+        let name = t.safe_name(i)
+        let message = if t.has_empty_constructor(i, secondary, true) {
+            "The class $name only contains utility functions. Consider defining it as an object."
+        } else if t.is_open(i) && t.has_empty_constructor(i, secondary, false) {
+            "The utility class $name should be final."
+        } else {
+            continue
+        }
+        report_spot(run, f, mut out, R_UTILITY_CLASS_WITH_PUBLIC_CONSTRUCTOR,
+            Spot { pos: t.leading_node(i), end: t.end(i), sig: i, elem: i }, message)
+    }
+}
+
+// ---- the Unused* rules
+
+/// Reports an unused parameter or property at its `name`; `from..end` is the declaration's text.
+fn report_unused(run: Run, f: File, mut out: Vec<Finding>, r: u8, decl: u64, name: u64, from: u64, end: u64,
+    move message: str) {
+    report_from(run, f, mut out, r, Spot { pos: name, end, sig: decl, elem: decl }, from, message)
+}
+
+fn unused_rules(run: Run, f: File, mut out: Vec<Finding>) {
+    let parameter = f.enabled(R_UNUSED_PARAMETER)
+    let member = f.enabled(R_UNUSED_PRIVATE_MEMBER)
+    let property = f.enabled(R_UNUSED_PRIVATE_PROPERTY)
+    if f.enabled(R_UNUSED_PRIVATE_CLASS) { unused_classes(run, f, mut out) }
+    if !parameter && !member && !property { return }
+    let index = f.t.name_index()
+    if parameter { unused_parameters(run, f, index, mut out) }
+    if member { unused_members(run, f, index, mut out) }
+    if property { unused_properties(run, f, index, mut out) }
+}
+
+// ---- UnusedParameter
+
+fn Tree.is_main_function(t: Tree, function: u64) -> bool {
+    if t.name(function) != "main" || t.has_modifier(function, "private") || t.has_modifier(function, "protected") ||
+        t.has_modifier(function, "internal") || t.is_override(function) { return false }
+    let list = t.child(function, K_PARAMS)
+    let params = if list == NONE { Vec.new<u64>() } else { t.parameters(list) }
+    if params.len() > 1 { return false }
+    if params.len() == 1 {
+        let ty = t.declared_type(params[0])
+        if ty == NONE { return false }
+        let modifiers = t.prev_sibling(params[0])
+        let spread = modifiers != NONE && t.kind(modifiers) == K_PARAM_MODIFIERS &&
+            std.text.contains(t.text(modifiers), "vararg")
+        if !t.text_is(ty, "Array<String>") && !(spread && t.text_is(ty, "String")) { return false }
+    }
+    let p = t.parent(function)
+    if t.kind(p) == K_SOURCE_FILE { return true }
+    if t.kind(p) != K_CLASS_BODY { return false }
+    let k = t.kind(t.parent(p))
+    (k == K_OBJECT || k == K_COMPANION || k == K_OBJECT_LITERAL) && t.has_annotation(function, "JvmStatic")
+}
+
+fn Tree.may_ignore_parameters(t: Tree, function: u64) -> bool {
+    for word in ["abstract", "open", "override", "operator", "external", "expect", "actual", "protected"] {
+        if t.has_modifier(function, word) { return true }
+    }
+    t.is_main_function(function)
+}
+
+fn unused_parameters(run: Run, f: File, index: NameIndex, mut out: Vec<Finding>) {
+    let t = f.t
+    let uses = USE_REFERENCE | USE_IMPORT | USE_LOCAL
+    let i: u64 = 0
+    while i < t.n {
+        let k = t.kind(i)
+        if is_classlike(k) && (t.has_modifier(i, "expect") ||
+            is_class_node(k) && (t.is_interface(i) || t.has_modifier(i, "external"))) {
+            i = t.next(i)
+            continue
+        }
+        if !is_function(k) {
+            i += 1
+            continue
+        }
+        // A function that may ignore its parameters is not descended into.
+        if t.may_ignore_parameters(i) {
+            i = t.next(i)
+            continue
+        }
+        let list = t.child(i, K_PARAMS)
+        if list != NONE {
+            for param in t.parameters(list) {
+                let name_node = t.name_node(param)
+                if name_node == NONE { continue }
+                let name = t.name(param)
+                if run.re.unused_parameter_allowed_names.matches(name) || index.has(name, i, t.next(i), uses) { continue }
+                report_unused(run, f, mut out, R_UNUSED_PARAMETER, param, name_node, t.parameter_start(param),
+                    t.parameter_end(param),
+                    "Function parameter `$name` is unused.")
+            }
+        }
+        i += 1
+    }
+}
+
+// ---- UnusedPrivateMember
+
+fn unused_members(run: Run, f: File, index: NameIndex, mut out: Vec<Finding>) {
+    let t = f.t
+    let uses = USE_REFERENCE | USE_ARGUMENT_NAME | USE_IMPORT
+    let functions: Vec<u64> = Vec.new<u64>()
+    let operators: Vec<str> = Vec.new<str>()
+    for i in 0..t.n {
+        if t.kind(i) != K_FUN || !t.is_private(i) { continue }
+        let class = t.ancestor(i, is_class_node)
+        if class != NONE && t.is_interface(class) { continue }
+        let name = t.name(i)
+        if run.re.unused_private_member_allowed_names.matches(name) { continue }
+        if t.has_modifier(i, "operator") { operators.push(name.clone()) }
+        functions.push(i)
+    }
+    for i in functions {
+        let name = t.name(i)
+        let operator = false
+        for o in operators { if o == name { operator = true } }
+        if operator || index.has(name, 0, t.n, uses) || name == "get" && index.indexes { continue }
+        report_decl(run, f, mut out, R_UNUSED_PRIVATE_MEMBER, i, "Private function `$name` is unused.")
+    }
+}
+
+// ---- UnusedPrivateProperty
+
+/// Reports the variable named at `name` unless it is used or allowed.
+fn unused_property(run: Run, f: File, index: NameIndex, mut out: Vec<Finding>, decl: u64, name_node: u64,
+    from: u64, end: u64) {
+    if name_node == NONE { return }
+    let t = f.t
+    let name = std.text.replace(t.text(name_node), "`", "")
+    let uses = USE_REFERENCE | USE_ARGUMENT_NAME
+    if run.re.unused_private_property_allowed_names.matches(name) || index.has(name, 0, t.n, uses) { return }
+    report_unused(run, f, mut out, R_UNUSED_PRIVATE_PROPERTY, decl, name_node, from, end,
+        "Private property `$name` is unused.")
+}
+
+fn unused_properties(run: Run, f: File, index: NameIndex, mut out: Vec<Finding>) {
+    let t = f.t
+    for i in 0..t.n {
+        let k = t.kind(i)
+        if k == K_PROPERTY {
+            if !t.is_local_property(i) && !t.is_private(i) { continue }
+            // Only a member or top level property binds plain comments before it.
+            let local = t.is_local_property(i)
+            let first = if local { t.kdoc_node(i) } else { t.leading_node(i) }
+            unused_property(run, f, index, mut out, i, t.name_node(i), t.start(first),
+                t.trailing_end(t.property_end(i), !local))
+        } else if k == K_WHEN_SUBJECT {
+            let v = t.child(i, K_VARIABLE_DECLARATION)
+            if v == NONE { continue }
+            // The property starts at `val` and ends before the `)`.
+            let first = i + 2
+            let close = t.child(i, T_RPAREN)
+            let value = if close == NONE { NONE } else { t.prev_sibling(close) }
+            if value == NONE { continue }
+            unused_property(run, f, index, mut out, i, t.name_node(i), t.start(first), t.end(value))
+        } else if k == K_FOR {
+            let c = i + 1
+            while c < t.next(i) {
+                if t.kind(c) == K_VARIABLE_DECLARATION {
+                    unused_property(run, f, index, mut out, c, t.child(c, K_SIMPLE_ID), t.start(c), t.end(c))
+                } else if t.kind(c) == K_MULTI_VARIABLE_DECLARATION {
+                    let v = c + 1
+                    while v < t.next(c) {
+                        if t.kind(v) == K_VARIABLE_DECLARATION {
+                            unused_property(run, f, index, mut out, v, t.child(v, K_SIMPLE_ID), t.start(v), t.end(v))
+                        }
+                        v = t.next(v)
+                    }
+                }
+                c = t.next(c)
+            }
+        } else if k == K_PRIMARY_CTOR {
+            let class = t.parent(i)
+            if t.has_modifier(class, "expect") || t.has_modifier(class, "data") || t.has_modifier(class, "value") ||
+                t.has_modifier(class, "inline") { continue }
+            let actual = t.has_modifier(i, "actual")
+            for param in t.parameters(i) {
+                let val_or_var = t.child(param, K_BINDING_PATTERN_KIND) != NONE
+                if !t.is_private(param) && (val_or_var || actual) { continue }
+                unused_property(run, f, index, mut out, param, t.name_node(param), t.start(t.kdoc_node(param)),
+                    t.trailing_end(t.end(param), false))
+            }
+        } else if k == K_SECONDARY_CTOR {
+            let list = t.child(i, K_PARAMS)
+            if list == NONE { continue }
+            for param in t.parameters(list) {
+                unused_property(run, f, index, mut out, param, t.name_node(param), t.parameter_start(param),
+                    t.parameter_end(param))
+            }
+        }
+    }
+}
+
+// ---- UnusedPrivateClass
+
+fn Tree.register_type(t: Tree, node: u64, mut named: Set<str>) {
+    let n = t.unwrapped_type(node)
+    if n == NONE { return }
+    if t.kind(n) == K_NULLABLE_TYPE {
+        n = t.unwrapped_type(t.first_type(n))
+        if n == NONE { return }
+    }
+    named.insert(t.text(n))
+    if t.kind(n) == K_USER_TYPE { named.insert(t.referenced_name(n)) }
+    for argument in t.type_arguments_of(n) {
+        let a = t.unwrapped_type(argument)
+        if a == NONE { continue }
+        if t.kind(a) == K_NULLABLE_TYPE {
+            let inner = t.unwrapped_type(t.first_type(a))
+            if inner != NONE { named.insert(t.text(inner)) }
+        } else {
+            named.insert(t.text(a))
+            t.register_type(a, mut named)
+        }
+    }
+}
+
+fn Tree.register_declared(t: Tree, node: u64, mut named: Set<str>) {
+    let ty = t.declared_type(node)
+    if ty != NONE { t.register_type(ty, mut named) }
+}
+
+/// Adds the name at `i` when it looks like a class name.
+fn Tree.register_class_name(t: Tree, i: u64, mut named: Set<str>) {
+    let k = t.kind(i)
+    if k != K_SIMPLE_ID && k != K_TYPE_ID { return }
+    let b = t.src[t.start(i)]
+    if b < 65u8 || b > 90u8 { return }
+    named.insert(t.text(i))
+    return
+}
+
+/// The names that count as a use of a class, per node of the visitor's sorts.
+fn Tree.register_names(t: Tree, i: u64, mut named: Set<str>) {
+    let k = t.kind(i)
+    if k == K_DELEGATION_SPECIFIER {
+        let entry = i + 1
+        if t.kind(entry) == K_CTOR_INVOCATION || t.kind(entry) == K_EXPLICIT_DELEGATION { entry = entry + 1 }
+        t.register_type(entry, mut named)
+    } else if k == K_ANNOTATION || k == K_FILE_ANNOTATION {
+        for ty in t.annotation_types(i) { named.insert(t.text(ty)) }
+    } else if k == K_PARAM || k == K_CLASS_PARAM || k == K_PARAMETER_WITH_OPTIONAL_TYPE || k == K_CATCH ||
+        k == K_FUN || k == K_ANON_FUN {
+        t.register_declared(i, mut named)
+    } else if k == K_VARIABLE_DECLARATION && t.kind(t.parent(i)) != K_MULTI_VARIABLE_DECLARATION {
+        t.register_declared(i, mut named)
+    } else if k == K_FUNCTION_TYPE {
+        let arrow = t.child(i, T_ARROW)
+        if arrow != NONE { t.register_type(t.sibling(arrow), mut named) }
+        let list = t.child(i, K_FUNCTION_TYPE_PARAMETERS)
+        if list == NONE { return }
+        let c = list + 1
+        while c < t.next(list) {
+            if is_type_node(t.kind(c)) { t.register_type(c, mut named) }
+            c = t.next(c)
+        }
+    } else if k == K_CALL {
+        let name = t.call_name(i)
+        if name != NONE { named.insert(t.text(name)) }
+        let suffix = t.child(i, K_CALL_SUFFIX)
+        if suffix == NONE { return }
+        let arguments = t.child(suffix, K_TYPE_ARGUMENTS)
+        if arguments == NONE { return }
+        let c = arguments + 1
+        while c < t.next(arguments) {
+            if t.kind(c) == K_TYPE_PROJECTION { t.register_type(t.first_type(c), mut named) }
+            c = t.next(c)
+        }
+    } else if k == K_NAVIGATION || k == K_DIRECTLY_ASSIGNABLE_EXPRESSION {
+        // `Foo.bar` and `Foo::bar`.
+        let suffix = t.child(i, K_NAV_SUFFIX)
+        if suffix == NONE { return }
+        let operator = t.kind(suffix + 1)
+        if operator == T_DOT || operator == T_COLONCOLON { t.register_class_name(i + 1, mut named) }
+    } else if k == K_CALLABLE_REFERENCE {
+        if t.kind(i + 1) != T_COLONCOLON {
+            t.register_class_name(i + 1, mut named)
+        } else {
+            let name = t.child(i, K_SIMPLE_ID)
+            if name != NONE { t.register_class_name(name, mut named) }
+        }
+    }
+}
+
+/// `KtClass.fqName`, or "" for a local class.
+fn Tree.class_fq_name(t: Tree, class: u64) -> str {
+    let out = t.name(class)
+    let p = t.parent(class)
+    while p != NONE && t.kind(p) != K_SOURCE_FILE {
+        let k = t.kind(p)
+        if is_classlike(k) && k != K_OBJECT_LITERAL { out = "${t.name(p)}.$out" }
+        else if k != K_CLASS_BODY && k != K_ENUM_BODY { return "" }
+        p = t.parent(p)
+    }
+    let package = t.package_name()
+    if package.is_empty() { out } else { "$package.$out" }
+}
+
+/// Is one of the dotted names a segment prefix of the other?
+fn segments_agree(a: str, b: str) -> bool {
+    a == b || a.starts_with("$b.") || b.starts_with("$a.")
+}
+
+fn Tree.imported_names(t: Tree) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let list = t.child(0, K_IMPORT_LIST)
+    if list == NONE { return out }
+    let c = list + 1
+    while c < t.next(list) {
+        let id = if t.kind(c) == K_IMPORT_HEADER { t.child(c, K_IDENTIFIER) } else { NONE }
+        if id != NONE { out.push(std.text.replace(t.text(id), "`", "")) }
+        c = t.next(c)
+    }
+    out
+}
+
+fn unused_classes(run: Run, f: File, mut out: Vec<Finding>) {
+    let t = f.t
+    let classes: Vec<u64> = Vec.new<u64>()
+    for i in 0..t.n { if t.kind(i) == K_CLASS && t.is_private(i) { classes.push(i) } }
+    if classes.is_empty() { return }
+    let named: Set<str> = Set.new<str>()
+    for i in 0..t.n { t.register_names(i, mut named) }
+    let imports = t.imported_names()
+    for class in classes {
+        let name = t.name(class)
+        if named.contains_str(name) { continue }
+        let fq = t.class_fq_name(class)
+        let imported = false
+        if !fq.is_empty() { for i in 0..imports.len() { if segments_agree(imports[i], fq) { imported = true } } }
+        if imported { continue }
+        report_spot(run, f, mut out, R_UNUSED_PRIVATE_CLASS,
+            Spot { pos: t.leading_node(class), end: t.end(class), sig: class, elem: class },
+            "Private class $name is unused.")
+    }
+}

@@ -1,0 +1,119 @@
+namespace bloodlint
+
+fn naming(body: str) -> str { "naming:\n  $body\n" }
+
+test "ClassNaming" {
+    provide { Ktp } {
+        assert lines("class bad\nobject `Good` { class inner }\nfun f() = object {}\n", R_CLASS_NAMING) == "1;"
+        assert lines_with(naming("ClassNaming:\n    classPattern: '[a-z]+'"), "class bad\nclass Good\n", R_CLASS_NAMING) == "2;"
+    }
+}
+
+test "EnumNaming" {
+    provide { Ktp } {
+        assert lines("enum class E {\n    ok,\n    Fine_1\n}\n", R_ENUM_NAMING) == "2;"
+        assert lines_with(naming("EnumNaming:\n    enumEntryPattern: '[a-z]+'"), "enum class E {\n    ok,\n    No\n}\n", R_ENUM_NAMING) == "3;"
+    }
+}
+
+test "FunctionNaming" {
+    provide { Ktp } {
+        assert lines("fun Bad() {}\nfun Foo(): Foo = x\nclass A { override fun Bad() {} }\nfun good() {}\n", R_FUNCTION_NAMING) == "1;"
+        assert lines_with(naming("FunctionNaming:\n    functionPattern: '[A-Z]+'"), "fun OK() {}\nfun no() {}\n", R_FUNCTION_NAMING) == "2;"
+        assert lines_with(naming("FunctionNaming:\n    excludeClassPattern: 'Skip.*'"), "class SkipMe { fun Bad() {} }\nclass A { fun Bad() {} }\n", R_FUNCTION_NAMING) == "2;"
+    }
+}
+
+test "ConstructorParameterNaming" {
+    provide { Ktp } {
+        let src = "class A(\n    val Bad: Int,\n    private val _x: Int,\n    override val Y: Int,\n    ok: Int,\n) {\n    constructor(Z: String) : this(1, 2, 3, 4)\n}\n"
+        assert lines(src, R_CONSTRUCTOR_PARAMETER_NAMING) == "2;3;7;"
+        assert lines_with(naming("ConstructorParameterNaming:\n    privateParameterPattern: '_[a-z]+'"), src, R_CONSTRUCTOR_PARAMETER_NAMING) == "2;7;"
+        assert lines_with(naming("ConstructorParameterNaming:\n    parameterPattern: '.*'"), src, R_CONSTRUCTOR_PARAMETER_NAMING) == "3;"
+        // The pattern does not reach secondary constructor parameters.
+        assert lines_with(naming("ConstructorParameterNaming:\n    excludeClassPattern: 'A'"), src, R_CONSTRUCTOR_PARAMETER_NAMING) == "7;"
+    }
+}
+
+test "FunctionParameterNaming" {
+    provide { Ktp } {
+        let src = "class A {\n    fun f(Bad: Int, ok: Int = 1) {}\n    override fun g(Bad: Int) {}\n    val l = { Bad: Int -> 1 }\n}\n"
+        assert lines(src, R_FUNCTION_PARAMETER_NAMING) == "2;"
+        assert lines_with(naming("FunctionParameterNaming:\n    parameterPattern: '.*'"), src, R_FUNCTION_PARAMETER_NAMING) == ""
+        assert lines_with(naming("FunctionParameterNaming:\n    excludeClassPattern: 'A'"), src, R_FUNCTION_PARAMETER_NAMING) == ""
+        assert lines_with(naming("FunctionParameterNaming:\n    excludeClassPattern: 'O'"), "object O { fun f(Bad: Int) {} }\n", R_FUNCTION_PARAMETER_NAMING) == "1;"
+    }
+}
+
+test "PackageNaming" {
+    provide { Ktp } {
+        assert lines("package a.B\n", R_PACKAGE_NAMING) == "1;"
+        assert lines("package a.`b`.cD\n", R_PACKAGE_NAMING) == ""
+        assert lines_with(naming("PackageNaming:\n    packagePattern: 'z.*'"), "package a\n", R_PACKAGE_NAMING) == "1;"
+    }
+}
+
+test "InvalidPackageDeclaration" {
+    provide { Ktp } {
+        assert lines_at("", "package a.b\n", "/r/a/b/C.kt", R_INVALID_PACKAGE_DECLARATION) == ""
+        assert lines_at("", "package a.b\n", "/r/a/c/C.kt", R_INVALID_PACKAGE_DECLARATION) == "1;"
+        let root = naming("InvalidPackageDeclaration:\n    rootPackage: 'com.x'")
+        assert lines_at(root, "package com.x.b\n", "/r/b/C.kt", R_INVALID_PACKAGE_DECLARATION) == ""
+        assert lines_at(root, "package com.xy\n", "/r/b/C.kt", R_INVALID_PACKAGE_DECLARATION) == "1;"
+        assert lines_at(root, "package org.b\n", "/r/org/b/C.kt", R_INVALID_PACKAGE_DECLARATION) == ""
+        let required = naming("InvalidPackageDeclaration:\n    rootPackage: 'com.x'\n    requireRootInDeclaration: true")
+        assert lines_at(required, "package org.b\n", "/r/org/b/C.kt", R_INVALID_PACKAGE_DECLARATION) == "1;"
+    }
+}
+
+test "MatchingDeclarationName" {
+    provide { Ktp } {
+        assert lines("class B\n", R_MATCHING_DECLARATION_NAME) == "1;"
+        assert lines("class A\nfun f() {}\n", R_MATCHING_DECLARATION_NAME) == ""
+        assert lines("class B\ntypealias A = B\n", R_MATCHING_DECLARATION_NAME) == ""
+        assert lines("private class B\n", R_MATCHING_DECLARATION_NAME) == ""
+        assert lines("fun f() {}\nclass B\n", R_MATCHING_DECLARATION_NAME) == ""
+        assert lines_with(naming("MatchingDeclarationName:\n    mustBeFirst: false"), "fun f() {}\nclass B\n", R_MATCHING_DECLARATION_NAME) == "2;"
+    }
+}
+
+test "MemberNameEqualsClassName" {
+    provide { Ktp } {
+        assert lines("class A {\n    fun a() {}\n    val A = 1\n}\n", R_MEMBER_NAME_EQUALS_CLASS_NAME) == "2;3;"
+        assert lines("interface A {\n    fun a()\n}\n", R_MEMBER_NAME_EQUALS_CLASS_NAME) == ""
+        assert lines("class A {\n    companion object {\n        fun a() = A()\n        fun A(): Int = 1\n    }\n}\n", R_MEMBER_NAME_EQUALS_CLASS_NAME) == "4;"
+        let src = "class A {\n    override fun a() {}\n}\n"
+        assert lines(src, R_MEMBER_NAME_EQUALS_CLASS_NAME) == ""
+        assert lines_with(naming("MemberNameEqualsClassName:\n    ignoreOverridden: false"), src, R_MEMBER_NAME_EQUALS_CLASS_NAME) == "2;"
+    }
+}
+
+test "TopLevelPropertyNaming" {
+    provide { Ktp } {
+        let src = "const val bad = 1\nval ok_1 = 1\nprivate val _p = 1\nval _q = 1\nclass A { val _r = 1 }\n"
+        assert lines(src, R_TOP_LEVEL_PROPERTY_NAMING) == "1;4;"
+        assert lines_with(naming("TopLevelPropertyNaming:\n    constantPattern: '[a-z]+'"), src, R_TOP_LEVEL_PROPERTY_NAMING) == "4;"
+        assert lines_with(naming("TopLevelPropertyNaming:\n    propertyPattern: '.*'"), src, R_TOP_LEVEL_PROPERTY_NAMING) == "1;"
+        assert lines_with(naming("TopLevelPropertyNaming:\n    privatePropertyPattern: '[a-z]+'"), src, R_TOP_LEVEL_PROPERTY_NAMING) == "1;3;4;"
+    }
+}
+
+test "ObjectPropertyNaming" {
+    provide { Ktp } {
+        let src = "object O {\n    const val _a = 1\n    val _b = 1\n    private val _c = 1\n    fun f() { val _d = 1 }\n}\n"
+        assert lines(src, R_OBJECT_PROPERTY_NAMING) == "2;3;"
+        assert lines_with(naming("ObjectPropertyNaming:\n    constantPattern: '.*'"), src, R_OBJECT_PROPERTY_NAMING) == "3;"
+        assert lines_with(naming("ObjectPropertyNaming:\n    propertyPattern: '.*'"), src, R_OBJECT_PROPERTY_NAMING) == "2;"
+        assert lines_with(naming("ObjectPropertyNaming:\n    privatePropertyPattern: '[a-z]+'"), src, R_OBJECT_PROPERTY_NAMING) == "2;3;4;"
+    }
+}
+
+test "VariableNaming" {
+    provide { Ktp } {
+        let src = "class A {\n    val Bad = 1\n    private val _ok = 1\n    override val No = 1\n    fun f() { val (X, y) = p; val Z = 1 }\n    companion object { val C = 1 }\n}\n"
+        assert lines(src, R_VARIABLE_NAMING) == "2;5;"
+        assert lines_with(naming("VariableNaming:\n    variablePattern: '.*'"), src, R_VARIABLE_NAMING) == ""
+        assert lines_with(naming("VariableNaming:\n    privateVariablePattern: '[a-z]+'"), src, R_VARIABLE_NAMING) == "2;3;5;"
+        assert lines_with(naming("VariableNaming:\n    excludeClassPattern: 'A'"), src, R_VARIABLE_NAMING) == "5;"
+    }
+}

@@ -1,0 +1,5 @@
+fun f() {
+    try {
+    } finally {
+    }
+}
