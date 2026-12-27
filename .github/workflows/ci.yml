@@ -19,8 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The oldest supported image, for the oldest glibc.
-          - { os: ubuntu-22.04, platform: linux-x86_64, cli: linux-x64, sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a }
+          # Blood needs Clang 16; the plugin job runs the result on an older glibc.
+          - { os: ubuntu-24.04, platform: linux-x86_64, cli: linux-x64, sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a }
           - { os: macos-15, platform: macos-arm64, cli: macos-arm64, sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -38,6 +38,10 @@ jobs:
       - run: chmod +x "$TREE_SITTER" && ./build.sh
       - run: cd analyzer && "$BLOOD" test
       - run: checks/detekt/check.sh
+      - if: runner.os == 'Linux'
+        run: |
+          ldd out/native/*/blood-lint
+          objdump -T out/native/*/blood-lint | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}
