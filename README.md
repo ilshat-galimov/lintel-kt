@@ -42,7 +42,7 @@ go to a baseline (`tasks.moduleBoundaries { baseline.from("...") }`), one `rule<
 Format and semantics: [BOUNDARIES.md](BOUNDARIES.md).
 
 Neither task is part of `check`; add `tasks.check { dependsOn("bloodLint") }` to change that. The analyzer for macOS
-(Apple silicon) and Linux (x86_64) ships inside the plugin.
+(Apple silicon) and Linux (x86_64, glibc 2.34 or newer) ships inside the plugin.
 
 ## Working on it
 
