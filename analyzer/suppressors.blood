@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // detekt-core's `ignoreAnnotated` and `ignoreFunction` suppressors, without type resolution.
 

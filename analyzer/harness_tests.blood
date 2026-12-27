@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // Shared test helpers. `lines(src, rule)` is "3;5;" for findings of `rule` on lines 3 and 5.
 

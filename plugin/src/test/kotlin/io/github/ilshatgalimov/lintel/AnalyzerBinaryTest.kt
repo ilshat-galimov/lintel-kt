@@ -1,4 +1,4 @@
-package io.github.ilshatgalimov.bloodlint
+package io.github.ilshatgalimov.lintel
 
 import java.io.File
 import org.gradle.api.GradleException
@@ -28,13 +28,13 @@ class AnalyzerBinaryTest {
         assertTrue(first.canExecute())
         assertEquals(first, AnalyzerBinary().unpack(cache))
         assertEquals(modified, first.lastModified())
-        assertEquals(listOf("blood-lint"), first.parentFile.list()!!.toList())
+        assertEquals(listOf("lintel"), first.parentFile.list()!!.toList())
     }
 
     @Test
     fun `an unsupported platform is named`() {
         val failure = assertThrows<GradleException> { AnalyzerBinary("plan9-mips").unpack(cache) }
 
-        assertEquals("blood-lint has no analyzer for plan9-mips", failure.message)
+        assertEquals("lintel has no analyzer for plan9-mips", failure.message)
     }
 }

@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 fn magic(option: str, src: str) -> str needs { Ktp } {
     lines_with("style:\n  MagicNumber:\n    $option\n", src, R_MAGIC_NUMBER)

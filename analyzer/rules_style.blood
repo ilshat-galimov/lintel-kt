@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // Rules of the style (first half) sets. List every ported rule in `style_implemented`.
 

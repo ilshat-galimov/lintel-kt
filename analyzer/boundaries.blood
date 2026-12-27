@@ -1,9 +1,9 @@
-namespace bloodlint
+namespace lintel
 
-// `blood-lint boundaries`: which module may use what. Files are read and checked in parallel,
+// `lintel boundaries`: which module may use what. Files are read and checked in parallel,
 // the index is merged in between.
 
-const BD_USAGE: str = "usage: blood-lint boundaries --rules FILE --modules FILE [--root DIR] [--baseline FILE] [--print-baseline] [--report xml:FILE] [--edges FILE] [--jobs 1] FILELIST|DIR..."
+const BD_USAGE: str = "usage: lintel boundaries --rules FILE --modules FILE [--root DIR] [--baseline FILE] [--print-baseline] [--report xml:FILE] [--edges FILE] [--jobs 1] FILELIST|DIR..."
 
 struct BdArgs {
     rules: str,
@@ -183,8 +183,8 @@ fn bd_lint(args: BdArgs, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     if !args.report.is_empty() { std.sys.Fs.write(absolute(args.report, cwd), report.xml.view_of().to_vec())? }
     if !args.edges.is_empty() { std.sys.Fs.write(absolute(args.edges, cwd), report.edges.view_of().to_vec())? }
     std.sys.Stdio.write_out(if args.print_baseline { report.baseline.view_of() } else { report.tsv.view_of() })?
-    for entry in report.stale { std.sys.Stdio.eprintln("blood-lint: warning: stale baseline entry: $entry") }
-    std.sys.Stdio.eprintln("blood-lint: ${report.summary}")
+    for entry in report.stale { std.sys.Stdio.eprintln("lintel: warning: stale baseline entry: $entry") }
+    std.sys.Stdio.eprintln("lintel: ${report.summary}")
     if report.found { 1u8 } else { 0u8 }
 }
 
@@ -198,11 +198,11 @@ fn bd_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio,
         bd_lint(parsed, cwd)?
     } catch {
         ConfigError { message } => {
-            std.sys.Stdio.eprintln("blood-lint: $message")
+            std.sys.Stdio.eprintln("lintel: $message")
             2u8
         },
         _ => {
-            std.sys.Stdio.eprintln("blood-lint: cannot read input or write output")
+            std.sys.Stdio.eprintln("lintel: cannot read input or write output")
             2u8
         },
     }

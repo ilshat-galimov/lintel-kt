@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // ReturnCount, ThrowsCount and MaxLineLength (max_line.blood).
 

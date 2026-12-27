@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // One lexer for Java and Kotlin. Comments give no tokens and a string gives one; the code of a
 // Kotlin template follows its string, wrapped in braces.

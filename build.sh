@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds out/native/<platform>/blood-lint for this machine. Needs git, clang, `blood` 0.0.23 and `tree-sitter` 0.27.3 (or BLOOD=, TREE_SITTER= paths).
+# Builds out/native/<platform>/lintel for this machine. Needs git, clang, `blood` 0.0.23 and `tree-sitter` 0.27.3 (or BLOOD=, TREE_SITTER= paths).
 # Upstream sources are fetched by commit into work/, which git ignores. `--gen` also regenerates analyzer/gen_*.blood.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -41,4 +41,4 @@ if [ "${1:-}" = --gen ]; then
 fi
 cd analyzer
 "$BLOOD" pkg fetch
-"$BLOOD" build bloodlint.main -o "../out/native/$PLATFORM/blood-lint"
+"$BLOOD" build lintel.main -o "../out/native/$PLATFORM/lintel"

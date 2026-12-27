@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 fn in_fun(body: str) -> str { "fun f() {\n    $body\n}\n" }
 

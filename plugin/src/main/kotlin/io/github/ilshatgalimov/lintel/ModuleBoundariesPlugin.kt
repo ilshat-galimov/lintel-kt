@@ -1,4 +1,4 @@
-package io.github.ilshatgalimov.bloodlint
+package io.github.ilshatgalimov.lintel
 
 import java.io.File
 import org.gradle.api.Plugin

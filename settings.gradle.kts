@@ -12,7 +12,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "blood-lint"
+rootProject.name = "lintel-kt"
 include("plugin")
 // The published artifact takes the project name.
-project(":plugin").name = "blood-lint-gradle-plugin"
+project(":plugin").name = "lintel-kt-gradle-plugin"

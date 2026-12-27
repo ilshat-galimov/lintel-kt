@@ -47,7 +47,7 @@ jobs:
       - run: checks/detekt/check.sh
       - if: runner.os == 'Linux'
         run: |
-          objdump -T out/native/*/blood-lint | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
+          objdump -T out/native/*/lintel | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}
@@ -66,7 +66,7 @@ jobs:
           pattern: native-*
           merge-multiple: true
           path: out/native
-      - run: chmod +x out/native/*/blood-lint
+      - run: chmod +x out/native/*/lintel
       - uses: actions/setup-java@v5
         with:
           distribution: temurin

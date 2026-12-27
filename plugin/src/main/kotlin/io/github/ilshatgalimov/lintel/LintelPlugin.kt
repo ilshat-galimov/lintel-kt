@@ -1,4 +1,4 @@
-package io.github.ilshatgalimov.bloodlint
+package io.github.ilshatgalimov.lintel
 
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -16,7 +16,7 @@ import org.gradle.work.DisableCachingByDefault
 
 /** Runs detekt's syntax rules over Kotlin sources. */
 @DisableCachingByDefault(because = "Takes about a second; the report may hold absolute paths")
-abstract class BloodLintTask : AnalyzerTask() {
+abstract class LintelTask : AnalyzerTask() {
 
     /** detekt config files, applied in order over detekt's defaults. */
     @get:InputFiles
@@ -40,10 +40,10 @@ abstract class BloodLintTask : AnalyzerTask() {
     }
 }
 
-/** Registers `bloodLint`. With detekt in the project it takes the inputs of the `detekt` task. */
-class BloodLintPlugin : Plugin<Project> {
+/** Registers `lintel`. With detekt in the project it takes the inputs of the `detekt` task. */
+class LintelPlugin : Plugin<Project> {
     override fun apply(target: Project) {
-        val lint = target.tasks.register<BloodLintTask>("bloodLint") {
+        val lint = target.tasks.register<LintelTask>("lintel") {
             description = "Runs detekt's syntax rules with a native analyzer."
         }
         target.pluginManager.withPlugin("io.gitlab.arturbosch.detekt") {

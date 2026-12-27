@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // One source file through every rules file.
 

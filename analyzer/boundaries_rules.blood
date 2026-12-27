@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // The modules file, the rules file, their patterns, and the check of one file's references.
 

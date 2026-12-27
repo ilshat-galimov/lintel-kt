@@ -1,6 +1,6 @@
 # Module boundary check: specification
 
-`blood-lint boundaries --rules FILE --modules FILE [--root DIR] [--baseline FILE] [--print-baseline] [--report xml:FILE] [--edges FILE] [--jobs 1] FILELIST|DIR...`
+`lintel boundaries --rules FILE --modules FILE [--root DIR] [--baseline FILE] [--print-baseline] [--report xml:FILE] [--edges FILE] [--jobs 1] FILELIST|DIR...`
 
 A separate mode of the same binary (first argument `boundaries`). Two passes over the whole repository, Java and
 Kotlin alike: index every declaration, then check every reference. No type resolution, no tree-sitter: one small lexer

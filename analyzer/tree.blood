@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // The syntax tree of one file: the shim's preorder records plus one kind code per node.
 // Kinds are resolved from their grammar names once; all later tests compare integers.

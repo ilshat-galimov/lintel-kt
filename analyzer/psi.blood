@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // PSI-like helpers over the tree-sitter tree. A node is its preorder index; NONE means absent.
 

@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 test "ThrowsCount" {
     provide { Ktp } {

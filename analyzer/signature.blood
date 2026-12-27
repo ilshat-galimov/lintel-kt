@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // detekt's Signatures.kt: the signature part of a baseline id `Rule:File.kt$signature`.
 

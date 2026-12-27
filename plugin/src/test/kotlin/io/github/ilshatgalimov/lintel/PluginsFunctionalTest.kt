@@ -1,4 +1,4 @@
-package io.github.ilshatgalimov.bloodlint
+package io.github.ilshatgalimov.lintel
 
 import java.io.File
 import org.gradle.testkit.runner.BuildResult
@@ -17,7 +17,7 @@ class PluginsFunctionalTest {
     @TempDir
     lateinit var projectDir: File
 
-    private val boundaries = """plugins { id("io.github.ilshat-galimov.module-boundaries") }"""
+    private val boundaries = """plugins { id("io.github.ilshat-galimov.lintel-kt.boundaries") }"""
 
     @BeforeEach
     fun settings() {
@@ -69,12 +69,12 @@ class PluginsFunctionalTest {
     }
 
     @Test
-    fun `bloodLint takes detekt's sources, config and baseline and does not run detekt`() {
+    fun `lintel takes detekt's sources, config and baseline and does not run detekt`() {
         write(
             "a/build.gradle.kts",
             """
             plugins {
-                id("io.github.ilshat-galimov.blood-lint")
+                id("io.github.ilshat-galimov.lintel-kt")
                 id("io.gitlab.arturbosch.detekt") version "1.23.4"
             }
             repositories { mavenCentral() }
@@ -84,21 +84,21 @@ class PluginsFunctionalTest {
         write("a/detekt.yml", "style:\n  MaxLineLength:\n    active: true\n    maxLineLength: 30\n")
         write("a/src/main/kotlin/A.kt", "package q\n\nval aLongLineThatIsOverTheLimit = 1\n")
 
-        val failed = run(":a:bloodLint", fails = true)
+        val failed = run(":a:lintel", fails = true)
 
         assertTrue("A.kt:3:" in failed.output && "[MaxLineLength]" in failed.output, failed.output)
         assertEquals(null, failed.task(":a:detekt"))
 
         run(":a:detektBaseline")
-        assertEquals(TaskOutcome.SUCCESS, run(":a:bloodLint").task(":a:bloodLint")!!.outcome)
+        assertEquals(TaskOutcome.SUCCESS, run(":a:lintel").task(":a:lintel")!!.outcome)
     }
 
     @Test
-    fun `bloodLint works without detekt`() {
-        write("a/build.gradle.kts", "plugins { id(\"io.github.ilshat-galimov.blood-lint\") }\ntasks.bloodLint { source.from(fileTree(\"src\")) }\n")
+    fun `lintel works without detekt`() {
+        write("a/build.gradle.kts", "plugins { id(\"io.github.ilshat-galimov.lintel-kt\") }\ntasks.lintel { source.from(fileTree(\"src\")) }\n")
         write("a/src/main/kotlin/A.kt", "package q\n\nfun f() {}\n")
 
-        val failed = run(":a:bloodLint", fails = true)
+        val failed = run(":a:lintel", fails = true)
 
         assertTrue("[EmptyFunctionBlock]" in failed.output, failed.output)
         assertFalse("There was a problem" in failed.output, failed.output)

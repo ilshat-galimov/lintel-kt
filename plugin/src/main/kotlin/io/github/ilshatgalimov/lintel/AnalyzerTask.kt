@@ -1,4 +1,4 @@
-package io.github.ilshatgalimov.bloodlint
+package io.github.ilshatgalimov.lintel
 
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -64,7 +64,7 @@ abstract class AnalyzerTask : DefaultTask() {
     init {
         group = "verification"
         analyzerDigest.convention(AnalyzerBinary().digest ?: "none")
-        cacheDirectory.convention(project.layout.dir(project.provider { File(project.gradle.gradleUserHomeDir, "blood-lint") }))
+        cacheDirectory.convention(project.layout.dir(project.provider { File(project.gradle.gradleUserHomeDir, "lintel") }))
         report.convention(project.layout.buildDirectory.file("reports/$name/$name.xml"))
     }
 

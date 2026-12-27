@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // Helpers of rules_style.blood: PSI parents, block statements, types and the per-file name index.
 

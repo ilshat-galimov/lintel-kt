@@ -1,4 +1,4 @@
-package io.github.ilshatgalimov.bloodlint
+package io.github.ilshatgalimov.lintel
 
 import java.io.File
 import java.nio.file.Files
@@ -13,19 +13,19 @@ internal class AnalyzerBinary(private val platform: String = currentPlatform()) 
 
     /** Unpacks the analyzer below [cache] once for each version of it. */
     fun unpack(cache: File): File {
-        val digest = digest ?: throw GradleException("blood-lint has no analyzer for $platform")
-        val target = File(cache, "$digest/blood-lint")
+        val digest = digest ?: throw GradleException("lintel has no analyzer for $platform")
+        val target = File(cache, "$digest/lintel")
         if (target.exists()) return target
         target.parentFile.mkdirs()
         // Parallel tasks may unpack at the same time: each writes its own file and moves it into place.
-        val part = File.createTempFile("blood-lint", ".part", target.parentFile)
-        resource("blood-lint")!!.use { input -> part.outputStream().use { input.copyTo(it) } }
+        val part = File.createTempFile("lintel", ".part", target.parentFile)
+        resource("lintel")!!.use { input -> part.outputStream().use { input.copyTo(it) } }
         part.setExecutable(true, false)
         Files.move(part.toPath(), target.toPath(), ATOMIC_MOVE)
         return target
     }
 
-    private fun resource(name: String) = javaClass.getResourceAsStream("/blood-lint/$platform/$name")
+    private fun resource(name: String) = javaClass.getResourceAsStream("/lintel/$platform/$name")
 }
 
 internal fun currentPlatform(

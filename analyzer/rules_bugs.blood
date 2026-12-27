@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // Rules of the potential-bugs and performance sets. List every ported rule in `bug_implemented`.
 

@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 const EMPTY_FUN: str = "fun f() {}\n"
 

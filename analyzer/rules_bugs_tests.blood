@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 fn equals_of(body: str) -> str { "class A {\n    override fun equals(other: Any?): Boolean $body\n    override fun hashCode() = 1\n}\n" }
 

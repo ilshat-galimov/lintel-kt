@@ -1,10 +1,10 @@
-namespace bloodlint
+namespace lintel
 
-// blood-lint [--config FILE[,FILE...]] [--no-defaults] [--baseline FILE] [--report xml:FILE] [--base-path DIR]
+// lintel [--config FILE[,FILE...]] [--no-defaults] [--baseline FILE] [--report xml:FILE] [--base-path DIR]
 //        [--print-ids] [--jobs 1] FILELIST|DIR...
-// blood-lint boundaries ...   (boundaries.blood)
+// lintel boundaries ...   (boundaries.blood)
 
-const USAGE: str = "usage: blood-lint [--config FILE[,FILE...]] [--no-defaults] [--baseline FILE] [--report xml:FILE] [--base-path DIR] [--print-ids] [--jobs 1] FILELIST|DIR...\n       blood-lint boundaries --rules FILE --modules FILE ... FILELIST|DIR..."
+const USAGE: str = "usage: lintel [--config FILE[,FILE...]] [--no-defaults] [--baseline FILE] [--report xml:FILE] [--base-path DIR] [--print-ids] [--jobs 1] FILELIST|DIR...\n       lintel boundaries --rules FILE --modules FILE ... FILELIST|DIR..."
 
 struct Args {
     configs: Vec<str>,
@@ -117,7 +117,7 @@ fn load_run(args: Args, cwd: str) -> Run needs { Ktp, std.sys.Fs, std.sys.Stdio 
         let text = std.sys.Fs.read_text(absolute(config, cwd)) catch { _ => fail ConfigError { message: "cannot read $config" } }
         settings.apply(config, text)?
     }
-    for rule in settings.unimplemented { std.sys.Stdio.eprintln("blood-lint: warning: rule $rule is active but not implemented") }
+    for rule in settings.unimplemented { std.sys.Stdio.eprintln("lintel: warning: rule $rule is active but not implemented") }
     let baseline: Set<str> = Set.new<str>()
     if !args.baseline.is_empty() {
         let text = std.sys.Fs.read_text(absolute(args.baseline, cwd)) catch { _ => fail ConfigError { message: "cannot read ${args.baseline}" } }
@@ -184,11 +184,11 @@ pub fn main() -> u8 {
             lint(run, args, cwd)?
         } catch {
             ConfigError { message } => {
-                std.sys.Stdio.eprintln("blood-lint: $message")
+                std.sys.Stdio.eprintln("lintel: $message")
                 2u8
             },
             _ => {
-                std.sys.Stdio.eprintln("blood-lint: cannot read input or write output")
+                std.sys.Stdio.eprintln("lintel: cannot read input or write output")
                 2u8
             },
         }

@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // What one file declares and refers to, and the index of all top-level names.
 

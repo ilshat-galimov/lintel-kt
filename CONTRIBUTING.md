@@ -39,7 +39,7 @@ PSI differs from the grammar:
     checks/references/run.sh PROJECT_DIR      # module references of a Gradle build against javac and the Kotlin parser
     ./gradlew check                           # the Gradle plugins, with the real binary
 
-`checks/compare_reports.py PROJECT_DIR` compares the reports of `./gradlew detekt bloodLint --continue` in a build that has both.
+`checks/compare_reports.py PROJECT_DIR` compares the reports of `./gradlew detekt lintel --continue` in a build that has both.
 
 ## Blood traps
 

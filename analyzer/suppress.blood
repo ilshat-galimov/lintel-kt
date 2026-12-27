@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // detekt's Suppressions.kt: the first Suppress/SuppressWarnings annotation of an element decides.
 

@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // PSI helpers of the naming, potential-bugs and performance rules.
 

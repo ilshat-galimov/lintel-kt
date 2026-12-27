@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 fn caught(body: str) -> str { "fun f() {\n    try { a() } catch (e: Exception) { $body }\n}\n" }
 

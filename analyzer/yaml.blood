@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // A reader for the YAML that detekt configs use: nested block maps, block and inline lists,
 // plain and quoted scalars and comments. A list item that is a map contributes its `value`.

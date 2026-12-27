@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // TSV and checkstyle XML output, and the baseline reader.
 

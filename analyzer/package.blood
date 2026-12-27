@@ -1,6 +1,6 @@
 Package {
-    name: "bloodlint"
-    entry: "bloodlint.main"
+    name: "lintel"
+    entry: "lintel.main"
     ffi: Ffi {
         symbols: ["ktp_*"]
         common: Link { ld_flags: ["-Lnative/lib"], libs: ["ktparse"] }

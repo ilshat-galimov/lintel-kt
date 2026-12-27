@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // Applies detekt config files over the defaults and compiles what has to be compiled once.
 

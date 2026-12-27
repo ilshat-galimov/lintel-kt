@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 /// The tokens' texts joined by blanks; literals are `_`.
 fn bd_words(src: str, kotlin: bool) -> str {

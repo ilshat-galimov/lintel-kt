@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // The read-only state of a run, the state of one file, and the only way to add a finding.
 

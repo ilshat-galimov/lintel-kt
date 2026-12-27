@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 fn bd_use() -> Vec<BdSrc> {
     let out: Vec<BdSrc> = Vec.new<BdSrc>()

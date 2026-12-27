@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 // Rules of the naming sets. List every ported rule in `naming_implemented`.
 

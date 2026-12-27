@@ -1,4 +1,4 @@
-namespace bloodlint
+namespace lintel
 
 /// "line:column message;" per finding of `rule` in `src` under the config `yaml`.
 fn detailed(yaml: str, src: str, rule: u8) -> str needs { Ktp } {
