@@ -1,0 +1,249 @@
+{
+ "cli": {
+  "detekt": {
+   "tag": "v1.23.4",
+   "commit": "fe4b3d55b9e5034377972636274a2d018c2c9530",
+   "files": 1075,
+   "lines": 112594,
+   "findings": {
+    "detekt": 5841,
+    "lintel": 5841,
+    "same": 5841
+   },
+   "lintel": {
+    "wall": {
+     "median": 0.144,
+     "min": 0.129,
+     "max": 0.156
+    },
+    "cpu": {
+     "median": 0.728,
+     "min": 0.723,
+     "max": 0.757
+    },
+    "rss": {
+     "median": 26.247,
+     "min": 25.723,
+     "max": 27.197
+    }
+   },
+   "detekt": {
+    "wall": {
+     "median": 4.073,
+     "min": 3.655,
+     "max": 4.241
+    },
+    "cpu": {
+     "median": 22.78,
+     "min": 22.174,
+     "max": 22.963
+    },
+    "rss": {
+     "median": 1275.38,
+     "min": 1118.552,
+     "max": 1361.183
+    }
+   },
+   "detekt-default": {
+    "wall": {
+     "median": 3.777,
+     "min": 3.622,
+     "max": 4.766
+    },
+    "cpu": {
+     "median": 24.387,
+     "min": 22.504,
+     "max": 24.787
+    },
+    "rss": {
+     "median": 1327.071,
+     "min": 1182.876,
+     "max": 1354.072
+    }
+   }
+  },
+  "ktor": {
+   "tag": "3.0.0",
+   "commit": "6d55f8b4aa8ac2916056b2a7a83452c0f0f7f5bd",
+   "files": 1862,
+   "lines": 184863,
+   "findings": {
+    "detekt": 6061,
+    "lintel": 6061,
+    "same": 6059
+   },
+   "lintel": {
+    "wall": {
+     "median": 0.293,
+     "min": 0.262,
+     "max": 0.326
+    },
+    "cpu": {
+     "median": 1.511,
+     "min": 1.484,
+     "max": 1.563
+    },
+    "rss": {
+     "median": 33.964,
+     "min": 32.506,
+     "max": 34.488
+    }
+   },
+   "detekt": {
+    "wall": {
+     "median": 5.334,
+     "min": 5.19,
+     "max": 5.549
+    },
+    "cpu": {
+     "median": 34.701,
+     "min": 33.471,
+     "max": 35.174
+    },
+    "rss": {
+     "median": 1835.27,
+     "min": 1713.504,
+     "max": 1908.13
+    }
+   },
+   "detekt-default": {
+    "wall": {
+     "median": 5.59,
+     "min": 5.338,
+     "max": 5.665
+    },
+    "cpu": {
+     "median": 34.851,
+     "min": 32.878,
+     "max": 35.388
+    },
+    "rss": {
+     "median": 2050.9,
+     "min": 1874.641,
+     "max": 2079.08
+    }
+   }
+  },
+  "kotlin": {
+   "tag": "v2.1.0",
+   "commit": "5dd9cea66ee526f0251c9b1d2543229202622f6b",
+   "files": 11407,
+   "lines": 1480154,
+   "findings": {
+    "detekt": 80862,
+    "lintel": 80885,
+    "same": 80840
+   },
+   "lintel": {
+    "wall": {
+     "median": 4.395,
+     "min": 3.806,
+     "max": 4.568
+    },
+    "cpu": {
+     "median": 15.797,
+     "min": 15.379,
+     "max": 17.064
+    },
+    "rss": {
+     "median": 194.576,
+     "min": 192.676,
+     "max": 197.411
+    }
+   },
+   "detekt": {
+    "wall": {
+     "median": 31.575,
+     "min": 29.829,
+     "max": 43.867
+    },
+    "cpu": {
+     "median": 202.912,
+     "min": 190.299,
+     "max": 222.604
+    },
+    "rss": {
+     "median": 4843.16,
+     "min": 4330.062,
+     "max": 5297.553
+    }
+   },
+   "detekt-default": {
+    "wall": {
+     "median": 33.94,
+     "min": 31.336,
+     "max": 43.04
+    },
+    "cpu": {
+     "median": 209.218,
+     "min": 200.41,
+     "max": 236.089
+    },
+    "rss": {
+     "median": 4917.838,
+     "min": 4709.237,
+     "max": 5110.006
+    }
+   }
+  }
+ },
+ "machine": {
+  "cpu": "Apple M1 Max",
+  "cores": 10,
+  "os": "Darwin 27.0.0",
+  "java": "openjdk version \"21.0.8\" 2025-07-15 LTS",
+  "load": [
+   41.4,
+   71.4
+  ]
+ },
+ "gradle": {
+  "warm": {
+   "lintel": {
+    "wall": {
+     "median": 0.898,
+     "min": 0.864,
+     "max": 0.915
+    }
+   },
+   "detekt": {
+    "wall": {
+     "median": 4.156,
+     "min": 3.593,
+     "max": 4.666
+    }
+   },
+   "nothing": {
+    "wall": {
+     "median": 0.52,
+     "min": 0.501,
+     "max": 0.532
+    }
+   }
+  },
+  "cold": {
+   "lintel": {
+    "wall": {
+     "median": 3.827,
+     "min": 3.619,
+     "max": 4.141
+    }
+   },
+   "detekt": {
+    "wall": {
+     "median": 10.029,
+     "min": 9.188,
+     "max": 11.194
+    }
+   },
+   "nothing": {
+    "wall": {
+     "median": 3.094,
+     "min": 3.058,
+     "max": 3.486
+    }
+   }
+  }
+ },
+ "runs": 5
+}
