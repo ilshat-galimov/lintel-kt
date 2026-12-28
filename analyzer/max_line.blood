@@ -220,13 +220,16 @@ fn Tree.line_element(t: Tree, from: u64, to: u64) -> LineElement {
             if end > first && first < t.end(inner) - 3 { return LineElement { node: inner, from, to: end } }
         } else if first < t.end(inner) {
             if !t.is_kdoc(inner) { return LineElement { node: inner, from: t.start(inner), to: t.end(inner) } }
-            let end = if t.src[first] == 42u8 { first + 1 } else { to }
-            return LineElement { node: inner, from: first, to: end }
+            return LineElement { node: inner, from: first, to: t.kdoc_element_end(inner, first, to) }
         }
     }
     let i: u64 = 1
     while i < t.n {
         if t.start(i) > to { break }
+        // A KDoc that goes on after its first line leaves its opening token there.
+        if t.start(i) >= from && t.end(i) > to && t.is_comment(i) && t.is_kdoc(i) {
+            return LineElement { node: i, from: t.start(i), to: t.start(i) + 3 }
+        }
         if t.start(i) >= from && t.end(i) > t.start(i) && t.is_psi_element(i) && !t.has_bound_comment(i) {
             let end = t.psi_end(i, to)
             if end <= to && !t.is_blank_or_quotes(i) { return LineElement { node: i, from: t.start(i), to: end } }
@@ -235,6 +238,34 @@ fn Tree.line_element(t: Tree, from: u64, to: u64) -> LineElement {
         i = if t.end(i) <= from { t.next(i) } else { i + 1 }
     }
     LineElement { node: NONE, from: 0, to: 0 }
+}
+
+/// End of the first PSI element of a KDoc line that starts at `first` and ends at `to`: the KDoc's
+/// section when the line holds all of it, else the leading asterisk or the text.
+fn Tree.kdoc_element_end(t: Tree, kdoc: u64, first: u64, to: u64) -> u64 {
+    let star = t.src[first] == 42u8
+    if star {
+        let content = t.start(kdoc) + 3
+        while content < first && is_space(t.src[content]) { content += 1 }
+        if content < first { return first + 1 }
+        // These two tags begin a section of their own; the one before it holds the asterisk.
+        let tag = first + 1
+        while tag < to && is_space(t.src[tag]) { tag += 1 }
+        if t.is_tag_at(tag, "@constructor") || t.is_tag_at(tag, "@property") { return tag }
+    }
+    let close = t.end(kdoc) - 1
+    while close > first + 1 && t.src[close - 1] == 42u8 { close -= 1 }
+    if close <= to { return close }
+    while close > to && is_space(t.src[close - 1]) { close -= 1 }
+    if star && close > to { return first + 1 }
+    let end = to
+    while end > first && is_space(t.src[end - 1]) { end -= 1 }
+    end
+}
+
+fn Tree.is_tag_at(t: Tree, at: u64, tag: str) -> bool {
+    let after = at + tag.len()
+    starts_at(t.src.view_of(), at, tag) && (after >= t.src.len() || !is_letter(t.src[after]))
 }
 
 /// Wrapper nodes of the grammar that PSI does not have.

@@ -69,9 +69,10 @@ line or count is in both columns here:
 | kotlin | FunctionOnlyReturningConstant | 0 | 1 |
 | kotlin | NestedBlockDepth | 1 | 0 |
 
-Baselines: with the baseline that detekt writes for ktor, Lintel still reports 21 of the 6,061 findings, because its ids
-for them differ: 20 of `MaxLineLength`, nearly all on KDoc lines, and one of `IteratorNotThrowingNoSuchElementException`
-on an anonymous object. The Gradle benchmark therefore uses a baseline with the ids of both tools.
+Baselines: with the baseline that detekt writes for ktor, Lintel still reports 2 of the 6,061 findings, because its ids
+for them differ: a `MaxLineLength` on a string and an `IteratorNotThrowingNoSuchElementException` on an anonymous object.
+With version 0.1.0 it was 21, the rest of them `MaxLineLength` on KDoc lines. The Gradle benchmark therefore uses a
+baseline with the ids of both tools.
 
 ## Method
 
