@@ -6,7 +6,7 @@
 Needs `./build.sh`, a JDK 17+ and, for `gradle`, `./gradlew :lintel-kt-gradle-plugin:jar`. Downloads into work/bench.
 One process at a time, the tools take turns: background load hits both alike.
 """
-import collections, json, os, platform, re, shutil, statistics, subprocess, sys, time, urllib.request
+import collections, hashlib, json, os, platform, re, shutil, statistics, subprocess, sys, time, urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -18,6 +18,7 @@ RESULTS = HERE / "results.json"
 RULES = HERE / "rules.yml"
 JAR = WORK / "detekt-cli-1.23.4-all.jar"
 JAR_URL = "https://github.com/detekt/detekt/releases/download/v1.23.4/detekt-cli-1.23.4-all.jar"
+JAR_SHA256 = "2b1e88d297bb433e093197814557646bac1fa0bf6e4206630941889d925e00e0"
 LINTEL = next(ROOT.glob(f"out/native/{'macos' if sys.platform == 'darwin' else 'linux'}-*/lintel"))
 TESTS = re.compile(r"(^|/)(testData|test-data|tests?|tests-gen|[a-z-]*testing[a-z-]*)/", re.I)
 CORPORA = {  # name: repository, tag, commit, paths left out
@@ -50,6 +51,19 @@ def corpus(name):
     return target
 
 
+def detekt_jar():
+    """Downloads detekt's CLI once; a file with another digest never runs."""
+    part = JAR
+    if not JAR.exists():
+        part = JAR.with_suffix(".part")
+        urllib.request.urlretrieve(JAR_URL, part)
+    digest = hashlib.sha256(part.read_bytes()).hexdigest()
+    if digest != JAR_SHA256:
+        part.unlink()
+        sys.exit(f"{JAR_URL}: sha256 is {digest}, expected {JAR_SHA256}")
+    part.rename(JAR)
+
+
 def measured(cmd, log):
     """Wall seconds, CPU seconds, peak resident MB. Findings make both tools exit with 1 or 2."""
     with open(log, "wb") as out:
@@ -73,8 +87,7 @@ def findings(report):
 
 
 def cli(runs):
-    if not JAR.exists():
-        urllib.request.urlretrieve(JAR_URL, JAR)
+    detekt_jar()
     out = {}
     for name in CORPORA:
         src = corpus(name)
