@@ -38,6 +38,7 @@ PSI differs from the grammar:
     checks/detekt/check.sh                    # findings on detekt's own spec snippets
     checks/references/run.sh PROJECT_DIR      # module references of a Gradle build against javac and the Kotlin parser
     ./gradlew check                           # the Gradle plugins, with the real binary
+    checks/bench/run.py                       # time and memory against detekt, see BENCHMARKS.md
 
 `checks/compare_reports.py PROJECT_DIR` compares the reports of `./gradlew detekt lintel --continue` in a build that has both.
 
