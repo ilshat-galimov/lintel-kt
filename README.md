@@ -39,7 +39,7 @@ Add Lintel next to detekt:
 ```kotlin
 plugins {
     id("io.gitlab.arturbosch.detekt") version "1.23.4"
-    id("io.github.ilshat-galimov.lintel-kt") version "0.1.0"
+    id("io.github.ilshat-galimov.lintel-kt") version "0.1.1"
 }
 ```
 
@@ -116,7 +116,7 @@ command to repeat it.
 
 ```kotlin
 // root build.gradle.kts
-plugins { id("io.github.ilshat-galimov.lintel-kt.boundaries") version "0.1.0" }
+plugins { id("io.github.ilshat-galimov.lintel-kt.boundaries") version "0.1.1" }
 ```
 
 ```yaml
