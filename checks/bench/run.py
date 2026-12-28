@@ -136,7 +136,7 @@ detekt {{
     gradlew = [ROOT / "gradlew", "-p", build, "-q"]
     if not (build / "baseline.xml").exists():
         sh(*gradlew, "detektBaseline")
-        # Lintel's ids differ from detekt's for long KDoc lines; with both tools' ids in the file both tasks pass.
+        # A few of Lintel's ids differ from detekt's; with both tools' ids in the file both tasks pass.
         ids = subprocess.run([str(LINTEL), "--no-defaults", "--config", str(RULES), "--print-ids", str(src)], capture_output=True, text=True).stdout
         text = (build / "baseline.xml").read_text()
         extra = "".join(f"    <ID>{escape(i)}</ID>\n" for i in sorted(set(ids.splitlines())))

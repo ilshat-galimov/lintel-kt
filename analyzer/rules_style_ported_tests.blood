@@ -30,3 +30,36 @@ test "MaxLineLength" {
         assert lines_with("style:\n  MaxLineLength:\n    maxLineLength: 200\n", "val x = \"$long\"\n", R_MAX_LINE_LENGTH) == ""
     }
 }
+
+/// The signature part of the only MaxLineLength id, for `kdoc` above a function.
+fn kdoc_line_id(kdoc: str) -> str needs { Ktp } {
+    let run = run_with("", true, Set.new<str>())
+    let out = ""
+    for f in findings_in(run, "$kdoc\nfun f() = 1\n", "/p/src/main/A.kt") {
+        if f.rule == R_MAX_LINE_LENGTH { out.push("${f.id};") }
+    }
+    out
+}
+
+// Every expected id is what detekt 1.23.4 writes to its baseline.
+test "MaxLineLength baseline ids in KDoc" {
+    provide { Ktp } {
+        let long = repeated("a", 130)
+        let id = "MaxLineLength:A.kt$$"
+        // The line holds all of the KDoc's section.
+        assert kdoc_line_id("/**\n * $long\n */") == "$id* $long;"
+        assert kdoc_line_id("/**\n * $long  \n **/") == "$id* $long;"
+        assert kdoc_line_id("/**\n * $long */") == "$id* $long ;"
+        assert kdoc_line_id("/**\n * @param $long\n */") == "$id* @param $long;"
+        // More lines: the asterisk alone.
+        assert kdoc_line_id("/**\n * $long\n * b\n */") == "$id*;"
+        assert kdoc_line_id("/**\n * b\n * $long\n */") == "$id*;"
+        assert kdoc_line_id("/**\n * $long\n *\n */") == "$id*;"
+        // Tags that begin a section.
+        assert kdoc_line_id("/**\n * @property $long\n * b\n */") == "$id* ;"
+        assert kdoc_line_id("/**\n * @constructor $long\n */") == "$id* ;"
+        // Text on the opening line.
+        assert kdoc_line_id("/** $long\n * b\n */") == "$id/**;"
+        assert kdoc_line_id("/**\n $long\n b\n */") == "$id$long;"
+    }
+}

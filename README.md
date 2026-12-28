@@ -80,8 +80,8 @@ Lintel for a quick answer while you work and early in CI, detekt for the rest.
 
 An active rule that Lintel does not have is named in a warning, so nothing is skipped silently.
 
-Known gap: a few entries of a detekt baseline are not recognised, so those findings come back. On ktor it is 21 of 6,061,
-almost all of them `MaxLineLength` on KDoc lines.
+Known gap: a few entries of a detekt baseline are not recognised, so those findings come back. On ktor it is 2 of 6,061
+(21 with version 0.1.0).
 
 ## Benchmarks
 
