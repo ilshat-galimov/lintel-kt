@@ -46,6 +46,7 @@ abstract class AnalyzerTask : DefaultTask() {
     @get:Internal
     internal abstract val cacheDirectory: DirectoryProperty
 
+    /** Files, and directories searched for files with one of [extensions]. */
     @get:InputFiles
     @get:SkipWhenEmpty
     @get:IgnoreEmptyDirectories
@@ -68,6 +69,10 @@ abstract class AnalyzerTask : DefaultTask() {
         report.convention(project.layout.buildDirectory.file("reports/$name/$name.xml"))
     }
 
+    /** The files to take from a directory in [source]; the analyzer reads every file it is given as source code. */
+    @get:Internal
+    protected abstract val extensions: Set<String>
+
     /** The arguments before the ones every mode shares. */
     protected abstract fun modeArguments(): List<String>
 
@@ -82,7 +87,7 @@ abstract class AnalyzerTask : DefaultTask() {
     fun analyze() {
         val executable = binary.asFile.orNull ?: AnalyzerBinary().unpack(cacheDirectory.get().asFile)
         val sources = File(temporaryDir, "sources.txt")
-        sources.writeText(source.files.map { it.absolutePath }.sorted().joinToString("\n", postfix = "\n"))
+        sources.writeText(sourceFiles().map { it.absolutePath }.distinct().sorted().joinToString("\n", postfix = "\n"))
         val stdout = ByteArrayOutputStream()
         val stderr = ByteArrayOutputStream()
         val exit = execOperations.exec {
@@ -92,6 +97,10 @@ abstract class AnalyzerTask : DefaultTask() {
             isIgnoreExitValue = true
         }.exitValue
         checkResult(exit, stdout.toString(Charsets.UTF_8), stderr.toString(Charsets.UTF_8).trimEnd())
+    }
+
+    private fun sourceFiles(): List<File> = source.files.flatMap { file ->
+        if (file.isDirectory) file.walk().filter { it.isFile && it.extension in extensions }.toList() else listOf(file)
     }
 
     private fun checkResult(exit: Int, stdout: String, stderr: String) {

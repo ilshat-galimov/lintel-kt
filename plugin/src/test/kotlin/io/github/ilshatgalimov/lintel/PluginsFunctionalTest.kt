@@ -104,6 +104,33 @@ class PluginsFunctionalTest {
         assertFalse("There was a problem" in failed.output, failed.output)
     }
 
+    @Test
+    fun `lintel takes the Kotlin files of a directory`() {
+        write("a/build.gradle.kts", "plugins { id(\"io.github.ilshat-galimov.lintel-kt\") }\ntasks.lintel { source.from(\"src/main/kotlin\") }\n")
+        write("a/src/main/kotlin/q/A.kt", "package q\n\nfun f() {}\n")
+        write("a/src/main/kotlin/q/J.java", "package q;\nclass J { int x = 12345; }\n")
+
+        val failed = run(":a:lintel", fails = true)
+        assertTrue("A.kt:3:" in failed.output && "[EmptyFunctionBlock]" in failed.output, failed.output)
+        assertFalse("J.java" in failed.output, failed.output)
+
+        write("a/src/main/kotlin/q/A.kt", "package q\n\nclass A\n")
+        assertEquals(TaskOutcome.SUCCESS, run(":a:lintel").task(":a:lintel")!!.outcome)
+        assertEquals(TaskOutcome.UP_TO_DATE, run(":a:lintel").task(":a:lintel")!!.outcome)
+    }
+
+    @Test
+    fun `moduleBoundaries takes the Java and Kotlin files of a directory`() {
+        write("build.gradle.kts", "$boundaries\ntasks.moduleBoundaries { source.setFrom(\"a/src/main\", \"b/src/main\") }\n")
+        write("a/src/main/kotlin/A.kt", "package q\nimport p.Hidden\n")
+        write("a/src/main/resources/notes.txt", "import p.Hidden\n")
+
+        val failed = run("moduleBoundaries", fails = true)
+
+        assertTrue("A.kt:2: :a must not use p.Hidden from :b" in failed.output, failed.output)
+        assertFalse("notes.txt" in failed.output, failed.output)
+    }
+
     private fun write(path: String, text: String) = File(projectDir, path).run {
         parentFile.mkdirs()
         writeText(text)

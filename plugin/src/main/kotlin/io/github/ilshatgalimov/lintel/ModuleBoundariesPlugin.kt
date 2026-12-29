@@ -30,6 +30,9 @@ abstract class ModuleBoundariesTask : AnalyzerTask() {
     @get:Internal
     abstract val root: DirectoryProperty
 
+    @get:Internal
+    override val extensions: Set<String> get() = setOf("java", "kt")
+
     override fun modeArguments(): List<String> {
         val list = File(temporaryDir, "modules.tsv")
         list.writeText(modules.get().toSortedMap().entries.joinToString("\n", postfix = "\n") { "${it.key}\t${it.value}" })
