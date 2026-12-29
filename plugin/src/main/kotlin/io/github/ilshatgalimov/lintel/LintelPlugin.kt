@@ -8,6 +8,7 @@ import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.SourceTask
@@ -26,6 +27,9 @@ abstract class LintelTask : AnalyzerTask() {
     /** Whether [config] lies over detekt's defaults, or alone decides which rules run. */
     @get:Input
     abstract val buildUponDefaultConfig: Property<Boolean>
+
+    @get:Internal
+    override val extensions: Set<String> get() = setOf("kt", "kts")
 
     init {
         buildUponDefaultConfig.convention(true)
