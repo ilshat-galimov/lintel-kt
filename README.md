@@ -52,7 +52,7 @@ project, set them yourself:
 
 ```kotlin
 tasks.lintel {
-    source.from("src/main/kotlin")
+    source.from(fileTree("src/main/kotlin") { include("**/*.kt") })
     config.from("config/detekt.yml")
 }
 ```
